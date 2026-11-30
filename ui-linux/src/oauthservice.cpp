@@ -47,11 +47,13 @@ typedef struct _SecretSchema {
 } SecretSchema;
 
 typedef int (*secret_password_store_sync_fn)(const SecretSchema*, const char*, const char*, const char*, GCancellable*, GError**, ...);
+typedef int (*secret_password_clear_sync_fn)(const SecretSchema*, GCancellable*, GError**, ...);
 typedef void (*g_error_free_fn)(GError*);
 
 static void* g_libsecret = nullptr;
 static void* g_libglib = nullptr;
 static secret_password_store_sync_fn secret_password_store_sync = nullptr;
+static secret_password_clear_sync_fn secret_password_clear_sync = nullptr;
 static g_error_free_fn g_error_free = nullptr;
 static bool g_secretServiceAvailable = false;
 static bool g_secretServiceChecked = false;
@@ -85,6 +87,7 @@ static void initSecretService() {
     }
     
     secret_password_store_sync = (secret_password_store_sync_fn)dlsym(g_libsecret, "secret_password_store_sync");
+    secret_password_clear_sync = (secret_password_clear_sync_fn)dlsym(g_libsecret, "secret_password_clear_sync");
     g_error_free = (g_error_free_fn)dlsym(g_libglib, "g_error_free");
     
     if (!secret_password_store_sync || !g_error_free) {
@@ -148,6 +151,26 @@ bool OAuthService::storeTokenForPath(const QString &tokenPath, const QString &js
     if (!parseTokenPath(tokenPath, provider, account))
         return false;
     return storeTokenInSecretService(provider, account, json);
+}
+
+bool OAuthService::clearTokenForPath(const QString &tokenPath)
+{
+    initSecretService();
+    if (!g_secretServiceAvailable || !secret_password_clear_sync) return false;
+    QString provider, account;
+    if (!parseTokenPath(tokenPath, provider, account))
+        return false;
+    GError* error = nullptr;
+    int ok = secret_password_clear_sync(
+        &g_tokenSchema, nullptr, &error,
+        "provider", provider.toUtf8().constData(),
+        "account", account.toUtf8().constData(),
+        nullptr);
+    if (error) {
+        g_error_free(error);
+        return false;
+    }
+    return ok != 0;
 }
 
 QString OAuthService::generateRandomString(int length)
@@ -381,20 +404,24 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
 
     QNetworkReply *reply = nam->post(req, body.toString(QUrl::FullyEncoded).replace("%20", "+").toUtf8());
+    m_tokenReply = reply;
+    const int gen = m_authGeneration;
 
-    connect(reply, &QNetworkReply::finished, this, [this, self, reply, nam, code, retryCount]() {
+    connect(reply, &QNetworkReply::finished, this, [this, self, reply, nam, code, retryCount, gen]() {
         reply->setParent(nullptr);
         reply->deleteLater();
         nam->deleteLater();
 
-        if (!self) return;
+        if (!self || gen != m_authGeneration) return;
+        if (m_tokenReply == reply) m_tokenReply = nullptr;
 
         if (reply->error() != QNetworkReply::NoError) {
             // Retry once -- broken IPv6 fails instantly, retry gives IPv4 a chance
             if (retryCount < 2) {
                 qDebug() << "[OAuth] Token exchange failed, retrying:" << reply->errorString();
                 emit statusMessage("Retrying token exchange...");
-                QTimer::singleShot(500, this, [this, code, retryCount]() {
+                QTimer::singleShot(500, this, [this, self, code, retryCount, gen]() {
+                    if (!self || gen != m_authGeneration) return;
                     exchangeCodeForTokens(code, retryCount + 1);
                 });
                 return;
@@ -482,6 +509,11 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
 
 void OAuthService::cancel()
 {
+    ++m_authGeneration;
+    if (m_tokenReply) {
+        m_tokenReply->abort();
+        m_tokenReply = nullptr;
+    }
     if (m_server) {
         m_server->close();
         m_server->deleteLater();

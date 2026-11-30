@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -26,6 +27,7 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <mutex>
 #include <algorithm>
 #include <unordered_set>
 
@@ -57,8 +59,16 @@ static std::string GetConfigDir() {
 }
 
 static std::string ToLowerAscii(std::string s) {
-    for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+static bool IsAllDigits(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
 }
 
 static bool IsFolderProvider(const std::string& provider) {
@@ -209,6 +219,7 @@ std::string CmdAuthStatus(const std::string& provider, const std::string& tokenO
         return JsonError("Unknown provider: " + provider);
     }
 
+    prov->SetSkipStartupProbe(true);
     if (!prov->Init(tokenPath)) {
         return JsonObject({
             {"authenticated", JsonBool(false)},
@@ -244,6 +255,7 @@ std::string CmdAccountInfo(const std::string& provider, const std::string& token
         return JsonError("Unknown provider: " + provider);
     }
 
+    prov->SetSkipStartupProbe(true);
     if (!prov->Init(tokenPath)) {
         return JsonError("Failed to initialize provider");
     }
@@ -279,6 +291,7 @@ std::string CmdListRemoteApps(const std::string& provider, const std::string& ac
         return JsonError("Unknown provider: " + provider);
     }
     
+    prov->SetSkipStartupProbe(true);
     if (!prov->Init(tokenPath)) {
         return JsonError("Failed to initialize provider");
     }
@@ -354,6 +367,7 @@ std::string CmdListRemoteAppIds(const std::string& provider, const std::string& 
         return JsonError("Unknown provider: " + provider);
     }
     
+    prov->SetSkipStartupProbe(true);
     if (!prov->Init(tokenPath)) {
         return JsonError("Failed to initialize provider");
     }
@@ -454,6 +468,7 @@ std::string CmdDeleteRemoteApp(const std::string& provider, const std::string& a
         return JsonError("Unknown provider: " + provider);
     }
     
+    prov->SetSkipStartupProbe(true);
     if (!prov->Init(tokenPath)) {
         return JsonError("Failed to initialize provider");
     }
@@ -497,6 +512,7 @@ std::string CmdListBlobs(const std::string& provider, const std::string& account
         return JsonError("Unknown provider: " + provider);
     }
     
+    prov->SetSkipStartupProbe(true);
     if (!prov->Init(tokenPath)) {
         return JsonError("Failed to initialize provider");
     }
@@ -865,6 +881,7 @@ std::string CmdDeleteBlobs(const std::string& provider, const std::string& accou
         return JsonError("Unknown provider: " + provider);
     }
     
+    prov->SetSkipStartupProbe(true);
     if (!prov->Init(tokenPath)) {
         return JsonError("Failed to initialize provider");
     }
@@ -1324,6 +1341,7 @@ std::string CmdScanAll(const std::string& provider, const std::string& tokenOver
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
+    prov->SetSkipStartupProbe(true);
     if (!prov->Init(tokenPath)) {
         return JsonError("Failed to initialize provider");
     }
@@ -1351,7 +1369,7 @@ std::string CmdScanAll(const std::string& provider, const std::string& tokenOver
             return JsonError("Failed to list apps for account " + acct);
         }
         for (const auto& appId : appIds) {
-            if (appId.empty() || appId == "0") continue;
+            if (!IsAllDigits(appId) || appId == "0") continue;
             if (!firstApp) out << ",";
             out << JsonObject({
                 {"account_id", JsonString(acct)},
@@ -1438,6 +1456,7 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider,
                              {"message", JsonString("Unknown source provider: " + srcProvider)}}));
         return 1;
     }
+    src->SetSkipStartupProbe(true);
     if (!src->Init(srcTokenPath)) {
         emitLine(JsonObject({{"type", JsonString("error")},
                              {"message", JsonString("Failed to initialize source provider")}}));
@@ -1460,6 +1479,7 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider,
                              {"message", JsonString("Unknown dest provider: " + dstProvider)}}));
         return 1;
     }
+    dst->SetSkipStartupProbe(true);
     if (!dst->Init(dstTokenPath)) {
         src->Shutdown();
         emitLine(JsonObject({{"type", JsonString("error")},
@@ -1524,6 +1544,51 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider,
         }
     }
 
+    // Pre-list destination once to avoid per-file CheckExists round-trips.
+    std::unordered_set<std::string> dstExistingPaths;
+    bool haveDstIndex = false;
+    if (!realFiles.empty()) {
+        emitStatus("scanning", "Checking existing files on " + dstProvider + "...", -1, -1, -1);
+        std::vector<ICloudProvider::FileInfo> dstFiles;
+        bool dstComplete = false;
+        if (dst->ListChecked("", dstFiles, &dstComplete)) {
+            if (dstComplete) {
+                dstExistingPaths.reserve(dstFiles.size());
+                for (const auto& df : dstFiles) {
+                    if (!df.path.empty() && df.path.back() != '/')
+                        dstExistingPaths.insert(df.path);
+                }
+                haveDstIndex = true;
+            }
+        } else {
+            // Hierarchical providers (Google Drive, OneDrive): list per account present in source.
+            std::unordered_set<std::string> srcAccounts;
+            for (const auto& f : realFiles) {
+                size_t slash = f.path.find('/');
+                if (slash != std::string::npos && slash > 0)
+                    srcAccounts.insert(f.path.substr(0, slash));
+            }
+            bool allOk = !srcAccounts.empty();
+            for (const auto& acct : srcAccounts) {
+                std::vector<ICloudProvider::FileInfo> acctFiles;
+                bool acctComplete = false;
+                if (!dst->ListChecked(acct + "/", acctFiles, &acctComplete) || !acctComplete) {
+                    allOk = false;
+                    break;
+                }
+                for (const auto& df : acctFiles) {
+                    if (!df.path.empty() && df.path.back() != '/')
+                        dstExistingPaths.insert(df.path);
+                }
+            }
+            if (allOk) {
+                haveDstIndex = true;
+            } else {
+                dstExistingPaths.clear();
+            }
+        }
+    }
+
     int64_t total = static_cast<int64_t>(realFiles.size());
     emitLine(JsonObject({{"type", JsonString("start")}, {"total", JsonInt(total)}}));
 
@@ -1533,62 +1598,109 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider,
     int64_t failed = 0;
     uint64_t totalBytes = 0;
 
-    for (const auto& f : realFiles) {
-        done++;
+    std::atomic<size_t> nextIdx{0};
+    std::mutex emitMtx;
 
-        auto exists = dst->CheckExists(f.path);
-        for (int retry = 0; exists == ICloudProvider::ExistsStatus::Error && retry < 3; retry++) {
-            exists = dst->CheckExists(f.path);
-        }
-        if (exists == ICloudProvider::ExistsStatus::Exists) {
-            skipped++;
-            emitLine(JsonObject({{"type", JsonString("skip")},
+    const bool hasOneDrive = (ToLowerAscii(srcProvider) == "onedrive" ||
+                              ToLowerAscii(dstProvider) == "onedrive");
+    const size_t maxWorkers = hasOneDrive ? 4 : 8;
+    const size_t workerCount = std::min(maxWorkers, realFiles.size());
+
+    auto workerFn = [&]() {
+        for (;;) {
+            size_t idx = nextIdx.fetch_add(1);
+            if (idx >= realFiles.size()) break;
+            const auto& f = realFiles[idx];
+
+            if (haveDstIndex) {
+                if (dstExistingPaths.find(f.path) != dstExistingPaths.end()) {
+                    std::lock_guard<std::mutex> lk(emitMtx);
+                    done++;
+                    skipped++;
+                    emitLine(JsonObject({{"type", JsonString("skip")},
+                                         {"file", JsonString(f.path)},
+                                         {"done", JsonInt(done)},
+                                         {"total", JsonInt(total)},
+                                         {"reason", JsonString("exists")}}));
+                    continue;
+                }
+            } else {
+                auto exists = dst->CheckExists(f.path);
+                for (int retry = 0; exists == ICloudProvider::ExistsStatus::Error && retry < 3; retry++) {
+                    exists = dst->CheckExists(f.path);
+                }
+                if (exists == ICloudProvider::ExistsStatus::Exists) {
+                    std::lock_guard<std::mutex> lk(emitMtx);
+                    done++;
+                    skipped++;
+                    emitLine(JsonObject({{"type", JsonString("skip")},
+                                         {"file", JsonString(f.path)},
+                                         {"done", JsonInt(done)},
+                                         {"total", JsonInt(total)},
+                                         {"reason", JsonString("exists")}}));
+                    continue;
+                }
+                if (exists == ICloudProvider::ExistsStatus::Error) {
+                    std::lock_guard<std::mutex> lk(emitMtx);
+                    done++;
+                    failed++;
+                    emitLine(JsonObject({{"type", JsonString("error")},
+                                         {"file", JsonString(f.path)},
+                                         {"done", JsonInt(done)},
+                                         {"total", JsonInt(total)},
+                                         {"message", JsonString("Existence check failed")}}));
+                    continue;
+                }
+            }
+
+            // Download from source.
+            std::vector<uint8_t> data;
+            if (!src->Download(f.path, data)) {
+                std::lock_guard<std::mutex> lk(emitMtx);
+                done++;
+                failed++;
+                emitLine(JsonObject({{"type", JsonString("error")},
+                                     {"file", JsonString(f.path)},
+                                     {"done", JsonInt(done)},
+                                     {"total", JsonInt(total)},
+                                     {"message", JsonString("Download failed")}}));
+                continue;
+            }
+
+            // Upload to dest.
+            if (!dst->Upload(f.path, data.data(), data.size())) {
+                std::lock_guard<std::mutex> lk(emitMtx);
+                done++;
+                failed++;
+                emitLine(JsonObject({{"type", JsonString("error")},
+                                     {"file", JsonString(f.path)},
+                                     {"done", JsonInt(done)},
+                                     {"total", JsonInt(total)},
+                                     {"message", JsonString("Upload failed")}}));
+                continue;
+            }
+
+            std::lock_guard<std::mutex> lk(emitMtx);
+            done++;
+            migrated++;
+            totalBytes += data.size();
+            emitLine(JsonObject({{"type", JsonString("progress")},
                                  {"file", JsonString(f.path)},
                                  {"done", JsonInt(done)},
                                  {"total", JsonInt(total)},
-                                 {"reason", JsonString("exists")}}));
-            continue;
+                                 {"bytes", JsonInt(static_cast<int64_t>(data.size()))}}));
         }
-        if (exists == ICloudProvider::ExistsStatus::Error) {
-            failed++;
-            emitLine(JsonObject({{"type", JsonString("error")},
-                                 {"file", JsonString(f.path)},
-                                 {"done", JsonInt(done)},
-                                 {"total", JsonInt(total)},
-                                 {"message", JsonString("Existence check failed")}}));
-            continue;
-        }
+    };
 
-        // Download from source.
-        std::vector<uint8_t> data;
-        if (!src->Download(f.path, data)) {
-            failed++;
-            emitLine(JsonObject({{"type", JsonString("error")},
-                                 {"file", JsonString(f.path)},
-                                 {"done", JsonInt(done)},
-                                 {"total", JsonInt(total)},
-                                 {"message", JsonString("Download failed")}}));
-            continue;
-        }
-
-        // Upload to dest.
-        if (!dst->Upload(f.path, data.data(), data.size())) {
-            failed++;
-            emitLine(JsonObject({{"type", JsonString("error")},
-                                 {"file", JsonString(f.path)},
-                                 {"done", JsonInt(done)},
-                                 {"total", JsonInt(total)},
-                                 {"message", JsonString("Upload failed")}}));
-            continue;
-        }
-
-        migrated++;
-        totalBytes += data.size();
-        emitLine(JsonObject({{"type", JsonString("progress")},
-                             {"file", JsonString(f.path)},
-                             {"done", JsonInt(done)},
-                             {"total", JsonInt(total)},
-                             {"bytes", JsonInt(static_cast<int64_t>(data.size()))}}));
+    if (workerCount <= 1) {
+        workerFn();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+        for (size_t w = 0; w < workerCount; ++w)
+            workers.emplace_back(workerFn);
+        for (auto& t : workers)
+            t.join();
     }
 
     src->Shutdown();
@@ -1691,8 +1803,8 @@ static bool ParseOptionalTokenFlag(int argc, char** argv, int startIdx,
                                    std::string& outToken, std::string& outErr) {
     for (int i = startIdx; i < argc; i++) {
         if (strcmp(argv[i], "--token") == 0) {
-            if (i + 1 >= argc) {
-                outErr = "--token requires a path argument";
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                outErr = "--token requires a non-empty path argument";
                 return false;
             }
             outToken = argv[++i];
@@ -1872,14 +1984,14 @@ int RunCli(int argc, char** argv) {
         std::string srcToken, dstToken;
         for (int i = 5; i < argc; i++) {
             if (strcmp(argv[i], "--src-token") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: --src-token requires a path argument\n");
+                if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                    fprintf(stderr, "Error: --src-token requires a non-empty path argument\n");
                     return 1;
                 }
                 srcToken = argv[++i];
             } else if (strcmp(argv[i], "--dst-token") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: --dst-token requires a path argument\n");
+                if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                    fprintf(stderr, "Error: --dst-token requires a non-empty path argument\n");
                     return 1;
                 }
                 dstToken = argv[++i];

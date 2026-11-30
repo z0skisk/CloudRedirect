@@ -122,15 +122,31 @@ bool CloudProviderBase::RefreshAccessToken() {
     }
 
     std::string body = BuildRefreshBody(refreshTok);
-    auto r = Request("POST", TokenEndpointHost(), TokenEndpointPath(), body,
-                     {"Content-Type: application/x-www-form-urlencoded"});
+    HttpResp r;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
+        }
+        r = Request("POST", TokenEndpointHost(), TokenEndpointPath(), body,
+                    {"Content-Type: application/x-www-form-urlencoded"});
+        if (r.status == 200) break;
+        if (r.tlsFailure) break;
+        // Retry only transient transport/server errors, not 4xx auth rejections.
+        if (r.status != 0 && r.status != 429 && r.status < 500) break;
+        LOG("%s Token refresh transient failure (attempt %d, HTTP %d), retrying",
+            LogTag(), attempt + 1, r.status);
+    }
     if (r.status != 200) {
         LOG("%s Token refresh failed: HTTP %d", LogTag(), r.status);
         {
             std::lock_guard<std::mutex> lock(m_mtx);
             m_lastRefreshFailTime = (int64_t)time(nullptr);
         }
-        if (m_authFailureCb) m_authFailureCb(AuthFailureName());
+        // Only alarm the user with an auth-failure dialog on real 4xx rejections,
+        // not transient offline/timeout errors (HTTP 0 or 5xx).
+        if (m_authFailureCb && (r.status == 400 || r.status == 401 || r.status == 403)) {
+            m_authFailureCb(AuthFailureName());
+        }
         return false;
     }
     auto j = Json::Parse(r.body);

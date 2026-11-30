@@ -36,6 +36,7 @@ public partial class MigrationPage : Page
     private Process? _cliProcess;
 
     private bool _initializing;
+    private bool _loadingStagingFields;
     private bool _isScanning;
     private bool _isTargetAuthRunning;
     private bool _isVerifyingTarget;
@@ -210,10 +211,27 @@ public partial class MigrationPage : Page
             DestS3CaCertBox.Text = dialog.FileName;
     }
 
+    private void DestCredField_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_initializing || _loadingStagingFields) return;
+        if (SelectedSourceKey == SelectedDestKey && SelectedDestKey is "r2" or "s3")
+        {
+            _dstTargetVerified = false;
+            _dstAccountId = null;
+            _dstAccountLabel = null;
+            SetAccountText(DestAccountText, null);
+            SetDestTargetStatus(S.Get("Migration_NeedTargetAccount"), isError: false);
+            UpdateStartButtonState();
+        }
+    }
+
     private void ValidateAndScan()
     {
         if (SourceCombo == null || DestCombo == null || StartButton == null)
             return;
+
+        _dstInfoCts?.Cancel();
+        _isVerifyingTarget = false;
 
         string? src = SelectedSourceKey;
         string? dst = SelectedDestKey;
@@ -429,6 +447,15 @@ public partial class MigrationPage : Page
             return;
         }
 
+        bool sameAccount = !string.IsNullOrEmpty(_srcAccountId) &&
+                           !string.IsNullOrEmpty(_dstAccountId) &&
+                           string.Equals(_srcAccountId, _dstAccountId, StringComparison.Ordinal);
+        if (sameAccount)
+        {
+            StartButton.IsEnabled = false;
+            return;
+        }
+
         if (dst == "folder")
         {
             StartButton.IsEnabled = _dstTargetVerified;
@@ -437,18 +464,13 @@ public partial class MigrationPage : Page
 
         if (src == dst)
         {
-            bool sameAccount = !string.IsNullOrEmpty(_srcAccountId) &&
-                               !string.IsNullOrEmpty(_dstAccountId) &&
-                               string.Equals(_srcAccountId, _dstAccountId, StringComparison.Ordinal);
-            StartButton.IsEnabled = _dstTargetVerified && !string.IsNullOrEmpty(_dstAccountId) && !sameAccount;
+            StartButton.IsEnabled = _dstTargetVerified &&
+                                    !string.IsNullOrEmpty(_srcAccountId) &&
+                                    !string.IsNullOrEmpty(_dstAccountId);
             return;
         }
 
-        // Cross-provider cloud (also guard against R2 <-> S3 pointing to identical bucket+prefix).
-        bool crossSame = !string.IsNullOrEmpty(_srcAccountId) &&
-                         !string.IsNullOrEmpty(_dstAccountId) &&
-                         string.Equals(_srcAccountId, _dstAccountId, StringComparison.Ordinal);
-        StartButton.IsEnabled = !crossSame;
+        StartButton.IsEnabled = true;
     }
 
     private void ReevaluateSameAccountConflict()
@@ -704,6 +726,7 @@ public partial class MigrationPage : Page
         }
 
         string stagingPath = GetStagingPath("r2");
+        string tempPath = stagingPath + ".verify.tmp";
         var cred = new Dictionary<string, string>
         {
             ["account_id"] = accountId,
@@ -715,9 +738,9 @@ public partial class MigrationPage : Page
         if (!string.IsNullOrEmpty(endpoint)) cred["endpoint"] = endpoint;
 
         var json = JsonSerializer.Serialize(cred, new JsonSerializerOptions { WriteIndented = true });
-        TokenFile.WriteJson(stagingPath, json);
+        TokenFile.WriteJson(tempPath, json);
 
-        await VerifyS3CompatibleTargetAsync("r2", stagingPath, DestR2SaveVerifyButton);
+        await VerifyS3CompatibleTargetAsync("r2", tempPath, stagingPath, DestR2SaveVerifyButton);
     }
 
     private async void DestS3SaveVerify_Click(object sender, RoutedEventArgs e)
@@ -740,6 +763,7 @@ public partial class MigrationPage : Page
         }
 
         string stagingPath = GetStagingPath("s3");
+        string tempPath = stagingPath + ".verify.tmp";
         var cred = new JsonObject
         {
             ["access_key_id"] = accessKey,
@@ -755,16 +779,20 @@ public partial class MigrationPage : Page
         if (!string.IsNullOrEmpty(caCertPath)) cred["ca_cert_path"] = caCertPath;
 
         var json = cred.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-        TokenFile.WriteJson(stagingPath, json);
+        TokenFile.WriteJson(tempPath, json);
 
-        await VerifyS3CompatibleTargetAsync("s3", stagingPath, DestS3SaveVerifyButton);
+        await VerifyS3CompatibleTargetAsync("s3", tempPath, stagingPath, DestS3SaveVerifyButton);
     }
 
-    private async Task VerifyS3CompatibleTargetAsync(string provider, string stagingPath, Wpf.Ui.Controls.Button button)
+    private async Task VerifyS3CompatibleTargetAsync(
+        string provider, string tempPath, string stagingPath, Wpf.Ui.Controls.Button button)
     {
         _dstInfoCts?.Cancel();
-        _dstInfoCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var token = _dstInfoCts.Token;
+        var myCts = new CancellationTokenSource();
+        _dstInfoCts = myCts;
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(myCts.Token, timeoutCts.Token);
+        var token = linked.Token;
 
         _isVerifyingTarget = true;
         _dstTargetVerified = false;
@@ -774,65 +802,76 @@ public partial class MigrationPage : Page
 
         try
         {
-            var info = await Task.Run(() => FetchAccountInfo(provider, stagingPath, token), token);
-            if (token.IsCancellationRequested) return;
+            var info = await Task.Run(() => FetchAccountInfo(provider, tempPath, token), token);
+            if (myCts.IsCancellationRequested) return;
             if (!info.Ok)
             {
                 SetDestTargetStatus(info.Error ?? "Failed to read destination credentials", isError: true);
                 return;
             }
 
-            _dstAccountId = info.AccountId;
-            _dstAccountLabel = info.AccountLabel;
-            SetAccountText(DestAccountText, info.AccountLabel);
-
             if (!string.IsNullOrEmpty(_srcAccountId) &&
-                string.Equals(_srcAccountId, _dstAccountId, StringComparison.Ordinal))
+                string.Equals(_srcAccountId, info.AccountId, StringComparison.Ordinal))
             {
+                _dstAccountId = info.AccountId;
+                _dstAccountLabel = info.AccountLabel;
+                SetAccountText(DestAccountText, info.AccountLabel);
                 SetDestTargetStatus(S.Get("Migration_SameAccount"), isError: true);
                 return;
             }
 
-            // Real bucket connectivity probe using the staging credentials file.
-            var (connOk, connErr) = await Task.Run(() => TestTargetConnection(provider, stagingPath, token), token);
-            if (token.IsCancellationRequested) return;
+            // Real bucket connectivity probe using the temporary credentials file.
+            var (connOk, connErr) = await Task.Run(() => TestTargetConnection(provider, tempPath, token), token);
+            if (myCts.IsCancellationRequested) return;
             if (!connOk)
             {
                 SetDestTargetStatus(S.Format("CloudProvider_TestFailed", connErr ?? "Connection failed"), isError: true);
                 return;
             }
 
+            // Only promote verified credentials into stagingPath after probe succeeds.
+            FileUtils.AtomicWriteAllBytes(stagingPath, File.ReadAllBytes(tempPath));
+            _dstAccountId = info.AccountId;
+            _dstAccountLabel = info.AccountLabel;
+            SetAccountText(DestAccountText, info.AccountLabel);
             _dstTargetVerified = true;
             SetDestTargetStatus(S.Format("Migration_TargetReady", info.AccountLabel), isError: false);
         }
         catch (OperationCanceledException)
         {
+            if (myCts.IsCancellationRequested) return;
             SetDestTargetStatus("Verification timed out.", isError: true);
         }
         catch (Exception ex)
         {
-            SetDestTargetStatus(ex.Message, isError: true);
+            if (!myCts.IsCancellationRequested)
+                SetDestTargetStatus(ex.Message, isError: true);
         }
         finally
         {
-            _isVerifyingTarget = false;
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
             button.IsEnabled = true;
-            ReevaluateSameAccountConflict();
+            if (_dstInfoCts == myCts)
+            {
+                _isVerifyingTarget = false;
+                ReevaluateSameAccountConflict();
+            }
         }
     }
 
     private void LoadR2StagingFields(string path)
     {
-        DestR2AccountIdBox.Text = "";
-        DestR2AccessKeyBox.Text = "";
-        DestR2SecretKeyBox.Password = "";
-        DestR2BucketBox.Text = "";
-        DestR2KeyPrefixBox.Text = "";
-        DestR2EndpointBox.Text = "";
-
-        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+        _loadingStagingFields = true;
         try
         {
+            DestR2AccountIdBox.Text = "";
+            DestR2AccessKeyBox.Text = "";
+            DestR2SecretKeyBox.Password = "";
+            DestR2BucketBox.Text = "";
+            DestR2KeyPrefixBox.Text = "";
+            DestR2EndpointBox.Text = "";
+
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             var json = TokenFile.ReadJson(path);
             if (string.IsNullOrEmpty(json)) return;
             using var doc = JsonDocument.Parse(json);
@@ -845,24 +884,26 @@ public partial class MigrationPage : Page
             if (root.TryGetProperty("endpoint", out var ep)) DestR2EndpointBox.Text = ep.GetString() ?? "";
         }
         catch { }
+        finally { _loadingStagingFields = false; }
     }
 
     private void LoadS3StagingFields(string path)
     {
-        DestS3EndpointBox.Text = "";
-        DestS3AccessKeyBox.Text = "";
-        DestS3SecretKeyBox.Password = "";
-        DestS3BucketBox.Text = "";
-        DestS3RegionBox.Text = "";
-        DestS3KeyPrefixBox.Text = "";
-        DestS3CaCertBox.Text = "";
-        DestS3SignPayloadCheck.IsChecked = false;
-        DestS3InsecureHttpCheck.IsChecked = false;
-        DestS3InsecureTlsCheck.IsChecked = false;
-
-        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+        _loadingStagingFields = true;
         try
         {
+            DestS3EndpointBox.Text = "";
+            DestS3AccessKeyBox.Text = "";
+            DestS3SecretKeyBox.Password = "";
+            DestS3BucketBox.Text = "";
+            DestS3RegionBox.Text = "";
+            DestS3KeyPrefixBox.Text = "";
+            DestS3CaCertBox.Text = "";
+            DestS3SignPayloadCheck.IsChecked = false;
+            DestS3InsecureHttpCheck.IsChecked = false;
+            DestS3InsecureTlsCheck.IsChecked = false;
+
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             var json = TokenFile.ReadJson(path);
             if (string.IsNullOrEmpty(json)) return;
             using var doc = JsonDocument.Parse(json);
@@ -879,6 +920,7 @@ public partial class MigrationPage : Page
             DestS3InsecureTlsCheck.IsChecked = root.TryGetProperty("allow_insecure_tls", out var it) && it.ValueKind == JsonValueKind.True;
         }
         catch { }
+        finally { _loadingStagingFields = false; }
     }
 
     // ── CLI helpers ─────────────────────────────────────────────────────
@@ -919,8 +961,16 @@ public partial class MigrationPage : Page
 
     private static string ExtractLastJsonObject(string text)
     {
-        int brace = text.LastIndexOf('{');
-        return brace >= 0 ? text[brace..] : text;
+        // CLI prints its JSON response on a single line (potentially after log lines).
+        // Never use LastIndexOf('{') — nested objects like {"apps":[{...}]} would slice inside the array.
+        string[] lines = text.Split('\n');
+        for (int i = lines.Length - 1; i >= 0; i--)
+        {
+            string line = lines[i].Trim();
+            if (line.StartsWith('{'))
+                return line;
+        }
+        return text.Trim();
     }
 
     private sealed record AccountInfoResult(bool Ok, string? AccountId, string? AccountLabel, string? Error);

@@ -203,6 +203,7 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestR2AccountIdBox"
                                         PlaceholderText="e.g. 1a2b3c4d5e6f..."
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_R2AccessKeyId}"
@@ -210,12 +211,14 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestR2AccessKeyBox"
                                         PlaceholderText="R2 access key id"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_R2SecretKey}"
                                        Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                        Margin="0,0,0,4" />
                             <PasswordBox x:Name="DestR2SecretKeyBox"
+                                         PasswordChanged="DestCredField_Changed"
                                          Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_R2Bucket}"
@@ -223,6 +226,7 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestR2BucketBox"
                                         PlaceholderText="bucket name"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_R2KeyPrefix}"
@@ -230,6 +234,7 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestR2KeyPrefixBox"
                                         PlaceholderText="e.g. cloudredirect/"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_R2Endpoint}"
@@ -237,6 +242,7 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestR2EndpointBox"
                                         PlaceholderText="leave blank for &lt;account&gt;.r2.cloudflarestorage.com"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,12" />
 
                             <StackPanel Orientation="Horizontal">
@@ -255,6 +261,7 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestS3EndpointBox"
                                         PlaceholderText="e.g. s3.us-east-1.amazonaws.com or minio.example.com:9000"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_S3AccessKeyId}"
@@ -262,12 +269,14 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestS3AccessKeyBox"
                                         PlaceholderText="access key id"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_S3SecretKey}"
                                        Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                        Margin="0,0,0,4" />
                             <PasswordBox x:Name="DestS3SecretKeyBox"
+                                         PasswordChanged="DestCredField_Changed"
                                          Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_S3Bucket}"
@@ -275,6 +284,7 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestS3BucketBox"
                                         PlaceholderText="bucket name"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_S3Region}"
@@ -282,6 +292,7 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestS3RegionBox"
                                         PlaceholderText="e.g. us-east-1"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_S3KeyPrefix}"
@@ -289,16 +300,23 @@
                                        Margin="0,0,0,4" />
                             <ui:TextBox x:Name="DestS3KeyPrefixBox"
                                         PlaceholderText="e.g. cloudredirect/"
+                                        TextChanged="DestCredField_Changed"
                                         Margin="0,0,0,10" />
 
                             <CheckBox x:Name="DestS3SignPayloadCheck"
                                       Content="{res:Loc CloudProvider_S3SignPayload}"
+                                      Checked="DestCredField_Changed"
+                                      Unchecked="DestCredField_Changed"
                                       Margin="0,0,0,4" />
                             <CheckBox x:Name="DestS3InsecureHttpCheck"
                                       Content="{res:Loc CloudProvider_S3AllowInsecureHttp}"
+                                      Checked="DestCredField_Changed"
+                                      Unchecked="DestCredField_Changed"
                                       Margin="0,0,0,4" />
                             <CheckBox x:Name="DestS3InsecureTlsCheck"
                                       Content="{res:Loc CloudProvider_S3AllowInsecureTls}"
+                                      Checked="DestCredField_Changed"
+                                      Unchecked="DestCredField_Changed"
                                       Margin="0,0,0,10" />
 
                             <TextBlock Text="{res:Loc CloudProvider_S3CaCertPath}"
@@ -311,6 +329,7 @@
                                 </Grid.ColumnDefinitions>
                                 <ui:TextBox x:Name="DestS3CaCertBox"
                                             Grid.Column="0"
+                                            TextChanged="DestCredField_Changed"
                                             PlaceholderText="e.g. C:\path\to\ca.pem" />
                                 <ui:Button Grid.Column="1"
                                            Content="{res:Loc CloudProvider_Browse}"
@@ -438,6 +457,7 @@
                         <TextBlock x:Name="ProgressTitle"
                                    Text="Migrating..."
                                    FontSize="18" FontWeight="SemiBold"
+                                   TextWrapping="Wrap"
                                    Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                    Margin="0,0,0,12" />
 

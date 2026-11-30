@@ -47,7 +47,16 @@ public:
             LOG("%s WinHttpOpen failed: %u", m_logTag, GetLastError());
             return false;
         }
-        WinHttpSetTimeouts(m_session, 5000, 5000, 10000, 10000);
+        // Enable Happy Eyeballs so broken/blackholed IPv6 falls back to IPv4
+        // immediately instead of burning the connect timeout (error 12002).
+#ifndef WINHTTP_OPTION_IPV6_FAST_FALLBACK
+#define WINHTTP_OPTION_IPV6_FAST_FALLBACK 154
+#endif
+        BOOL fastFallback = TRUE;
+        WinHttpSetOption(m_session, WINHTTP_OPTION_IPV6_FAST_FALLBACK,
+                         &fastFallback, sizeof(fastFallback));
+
+        WinHttpSetTimeouts(m_session, 5000, 10000, 15000, 15000);
         return true;
     }
 

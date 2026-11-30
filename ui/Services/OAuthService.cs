@@ -82,8 +82,46 @@ public sealed class OAuthService : IDisposable
         "https://login.microsoftonline.com/common/oauth2/v2.0/token";
     private const int OneDrivePort = 53682; // rclone's Azure AD app only has this port registered
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private readonly HttpClient _http = CreateHttpClient();
     private HttpListener? _listener;
+
+    private static HttpClient CreateHttpClient()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            ConnectCallback = async (context, ct) =>
+            {
+                // Prefer IPv4 first so broken/blackholed IPv6 does not stall token exchange.
+                var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, ct);
+                var ordered = addresses
+                    .OrderBy(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 0 : 1)
+                    .ToArray();
+
+                Exception? lastEx = null;
+                foreach (var addr in ordered)
+                {
+                    var socket = new System.Net.Sockets.Socket(
+                        addr.AddressFamily,
+                        System.Net.Sockets.SocketType.Stream,
+                        System.Net.Sockets.ProtocolType.Tcp);
+                    try
+                    {
+                        socket.NoDelay = true;
+                        await socket.ConnectAsync(addr, context.DnsEndPoint.Port, ct);
+                        return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        socket.Dispose();
+                        lastEx = ex;
+                    }
+                }
+                throw lastEx ?? new System.Net.Sockets.SocketException(
+                    (int)System.Net.Sockets.SocketError.HostNotFound);
+            }
+        };
+        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+    }
     private CancellationTokenSource? _cts;
     private string? _oauthState;      // CSRF protection
     private string? _codeVerifier;    // PKCE code verifier

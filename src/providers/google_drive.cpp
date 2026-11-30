@@ -5,6 +5,7 @@
 
 #include <thread>
 #include <chrono>
+#include <cctype>
 #include <random>
 #include <fstream>
 #include <atomic>
@@ -1471,7 +1472,7 @@ bool GoogleDriveProvider::GetAccountIdentity(AccountIdentity& out) {
     std::string displayName = user["displayName"].str();
 
     std::string emailLower = email;
-    for (char& c : emailLower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    for (char& c : emailLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     if (!permId.empty()) {
         out.id = "gdrive:" + permId;

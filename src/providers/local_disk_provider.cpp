@@ -3,6 +3,7 @@
 #include "log.h"
 #include <filesystem>
 #include <fstream>
+#include <cctype>
 
 bool LocalDiskProvider::Init(const std::string& rootPath) {
     // UTF-8; every fs call routes through FileUtil::Utf8ToPath.
@@ -234,7 +235,7 @@ bool LocalDiskProvider::GetAccountIdentity(AccountIdentity& out) {
 
     std::string canonId = norm;
 #ifdef _WIN32
-    for (char& c : canonId) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    for (char& c : canonId) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 #endif
 
     std::string display = m_root;

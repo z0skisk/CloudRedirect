@@ -2,6 +2,9 @@
 #include <QObject>
 #include <QString>
 #include <QTcpServer>
+#include <QPointer>
+
+class QNetworkReply;
 
 // OAuth2 auth code flow with PKCE.
 
@@ -20,6 +23,7 @@ public:
     // Sync a token JSON into the desktop Secret Service (if available) under
     // the key derived from tokenPath, matching LinuxTokenStore::Read.
     static bool storeTokenForPath(const QString &tokenPath, const QString &json);
+    static bool clearTokenForPath(const QString &tokenPath);
 
 signals:
     void authSucceeded(const QString &provider);
@@ -36,6 +40,8 @@ private:
     void exchangeCodeForTokens(const QString &code, int retryCount = 0);
 
     QTcpServer *m_server = nullptr;
+    QPointer<QNetworkReply> m_tokenReply;
+    int m_authGeneration = 0;
     QString m_provider;
     QString m_tokenPath;
     QString m_state;

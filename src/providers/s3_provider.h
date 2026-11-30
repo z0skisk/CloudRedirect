@@ -17,6 +17,7 @@ public:
     void Shutdown() override;
     bool IsAuthenticated() const override;
     bool GetAccountIdentity(AccountIdentity& out) override;
+    void SetSkipStartupProbe(bool skip) override { m_skipStartupProbe = skip; }
 
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool UploadBatch(const std::vector<UploadItem>& items) override;
@@ -57,6 +58,7 @@ protected:
     std::string m_keyPrefix;
     bool m_signPayload = false;
     bool m_versioningEnabled = false;
+    bool m_skipStartupProbe = false;
     bool m_ready = false;
     std::string m_lastUploadVersionId;
     mutable std::mutex m_lastUploadVersionIdMtx;

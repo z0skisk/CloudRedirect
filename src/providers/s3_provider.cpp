@@ -7,6 +7,7 @@
 
 #include <ctime>
 #include <cstdio>
+#include <cctype>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -130,7 +131,7 @@ bool S3Provider::Init(const std::string& configPath) {
 
     m_ready = true;
 
-    if (ProbeVersioningAtInit())
+    if (!m_skipStartupProbe && ProbeVersioningAtInit())
         m_versioningEnabled = GetBucketVersioning();
 
     return true;
@@ -151,7 +152,7 @@ bool S3Provider::GetAccountIdentity(AccountIdentity& out) {
     if (!m_ready || m_host.empty() || m_bucket.empty()) return false;
 
     std::string lowerHost = m_host;
-    for (char& c : lowerHost) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    for (char& c : lowerHost) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     // Normalize host:port so explicit default ports match implicit ones.
     std::string hostPort = lowerHost;

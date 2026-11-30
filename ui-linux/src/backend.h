@@ -154,6 +154,10 @@ public:
     Q_INVOKABLE bool promoteMigrationTarget(const QString &provider,
                                             const QString &dstTokenPath,
                                             bool isSameProvider);
+    // Cancels in-flight scan/account-info/target-verify queries when switching selections.
+    Q_INVOKABLE void cancelMigrationQueries();
+    // Converts a file:// QML FolderDialog URL into a decoded local filesystem path.
+    Q_INVOKABLE QString urlToLocalPath(const QString &url) const;
     // Cancels an in-flight scan or migration.
     Q_INVOKABLE void cancelMigration();
 
@@ -192,7 +196,9 @@ private:
     void cliLaunch(const QString &cliPath, const QStringList &cliArgs,
                    QString &program, QStringList &args) const;
     bool switchActiveProvider(const QString &provider);
-    void verifyMigrationTargetConnection(const QString &provider, const QString &stagingPath);
+    void verifyMigrationTargetConnection(const QString &provider,
+                                         const QString &tempPath,
+                                         const QString &stagingPath);
     void handleMigrationLine(const QByteArray &line);
     void appendCliLog(const QString &context, const QString &text) const;
     void loadConfig();

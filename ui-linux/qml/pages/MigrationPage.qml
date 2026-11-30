@@ -112,7 +112,7 @@ Page {
         if (hasSameAccountConflict()) return false
 
         if (dst === "folder") return dstTargetVerified
-        if (src === dst) return dstTargetVerified && dstAccountId !== ""
+        if (src === dst) return dstTargetVerified && srcAccountId !== "" && dstAccountId !== ""
         return true
     }
 
@@ -165,6 +165,7 @@ Page {
         }
         dstTargetVerified = true
         setTargetStatus("Destination ready: " + dstPath, false)
+        reevaluateConflict()
     }
 
     function reevaluateConflict() {
@@ -191,6 +192,9 @@ Page {
     function validateAndScan() {
         var src = srcKey()
         var dst = dstKey()
+        if (backend) backend.cancelMigrationQueries()
+        scanning = false
+        targetVerifying = false
         sourceApps = []
         srcAccountId = ""
         srcAccountLabel = ""
@@ -271,8 +275,7 @@ Page {
         id: sourceFolderDialog
         title: "Select Source Folder"
         onAccepted: {
-            var path = selectedFolder.toString()
-            if (path.startsWith("file://")) path = path.substring(7)
+            var path = backend ? backend.urlToLocalPath(selectedFolder.toString()) : selectedFolder.toString()
             sourceFolderField.text = path
             page.validateAndScan()
         }
@@ -282,8 +285,7 @@ Page {
         id: destFolderDialog
         title: "Select Destination Folder"
         onAccepted: {
-            var path = selectedFolder.toString()
-            if (path.startsWith("file://")) path = path.substring(7)
+            var path = backend ? backend.urlToLocalPath(selectedFolder.toString()) : selectedFolder.toString()
             destFolderField.text = path
             page.updateFolderDestState()
         }
@@ -397,13 +399,14 @@ Page {
         }
 
         function onMigrationTargetVerifyFinished(provider, ok, error) {
+            if (provider !== page.dstKey()) return
             if (!ok) {
                 page.targetVerifying = false
                 page.dstTargetVerified = false
                 page.setTargetStatus("Verification failed: " + error, true)
                 return
             }
-            if (backend && provider === page.dstKey()) {
+            if (backend) {
                 if (provider === "r2") page.loadTargetR2Form()
                 else if (provider === "s3") page.loadTargetS3Form()
                 backend.fetchAccountInfo("dst", provider, backend.migrationStagingPath(provider))
@@ -480,14 +483,14 @@ Page {
                 Layout.fillWidth: true
                 Layout.leftMargin: 20
                 Layout.rightMargin: 20
-                visible: backend && backend.activeProvider() !== "" && backend.activeProvider() !== "local"
+                visible: backend && backend.providerName !== "" && backend.providerName !== "local"
 
                 RowLayout {
                     width: parent.width
                     spacing: 8
                     Label { text: "Currently active:"; opacity: 0.7 }
                     Label {
-                        text: backend ? page.providerLabel(backend.activeProvider()) : ""
+                        text: backend ? page.providerLabel(backend.providerName) : ""
                         font.bold: true
                     }
                     Item { Layout.fillWidth: true }
@@ -688,17 +691,20 @@ Page {
                         Layout.fillWidth: true
                         spacing: 8
 
-                        TextField { id: destR2AccountIdField; Layout.fillWidth: true; placeholderText: "Account ID (32-char hex)" }
-                        TextField { id: destR2AccessKeyField; Layout.fillWidth: true; placeholderText: "Access Key ID" }
+                        function markDirty() { page.dstTargetVerified = false; page.dstAccountId = ""; page.dstAccountLabel = "" }
+
+                        TextField { id: destR2AccountIdField; Layout.fillWidth: true; placeholderText: "Account ID (32-char hex)"; onTextEdited: parent.markDirty() }
+                        TextField { id: destR2AccessKeyField; Layout.fillWidth: true; placeholderText: "Access Key ID"; onTextEdited: parent.markDirty() }
                         TextField {
                             id: destR2SecretField
                             Layout.fillWidth: true
                             echoMode: TextInput.Password
                             placeholderText: page.r2TargetHasSecret ? "Secret Access Key (leave blank to keep staged)" : "Secret Access Key"
+                            onTextEdited: parent.markDirty()
                         }
-                        TextField { id: destR2BucketField; Layout.fillWidth: true; placeholderText: "Bucket" }
-                        TextField { id: destR2KeyPrefixField; Layout.fillWidth: true; placeholderText: "Key Prefix (optional)" }
-                        TextField { id: destR2EndpointField; Layout.fillWidth: true; placeholderText: "Endpoint (optional)" }
+                        TextField { id: destR2BucketField; Layout.fillWidth: true; placeholderText: "Bucket"; onTextEdited: parent.markDirty() }
+                        TextField { id: destR2KeyPrefixField; Layout.fillWidth: true; placeholderText: "Key Prefix (optional)"; onTextEdited: parent.markDirty() }
+                        TextField { id: destR2EndpointField; Layout.fillWidth: true; placeholderText: "Endpoint (optional)"; onTextEdited: parent.markDirty() }
 
                         Button {
                             text: page.targetVerifying ? "Verifying..." : "Save & Verify Destination"
@@ -727,21 +733,24 @@ Page {
                         Layout.fillWidth: true
                         spacing: 8
 
-                        TextField { id: destS3EndpointField; Layout.fillWidth: true; placeholderText: "Endpoint (e.g. s3.us-east-1.amazonaws.com)" }
-                        TextField { id: destS3AccessKeyField; Layout.fillWidth: true; placeholderText: "Access Key ID" }
+                        function markDirty() { page.dstTargetVerified = false; page.dstAccountId = ""; page.dstAccountLabel = "" }
+
+                        TextField { id: destS3EndpointField; Layout.fillWidth: true; placeholderText: "Endpoint (e.g. s3.us-east-1.amazonaws.com)"; onTextEdited: parent.markDirty() }
+                        TextField { id: destS3AccessKeyField; Layout.fillWidth: true; placeholderText: "Access Key ID"; onTextEdited: parent.markDirty() }
                         TextField {
                             id: destS3SecretField
                             Layout.fillWidth: true
                             echoMode: TextInput.Password
                             placeholderText: page.s3TargetHasSecret ? "Secret Access Key (leave blank to keep staged)" : "Secret Access Key"
+                            onTextEdited: parent.markDirty()
                         }
-                        TextField { id: destS3BucketField; Layout.fillWidth: true; placeholderText: "Bucket" }
-                        TextField { id: destS3RegionField; Layout.fillWidth: true; placeholderText: "Region (e.g. us-east-1)" }
-                        TextField { id: destS3KeyPrefixField; Layout.fillWidth: true; placeholderText: "Key Prefix (optional)" }
-                        CheckBox { id: destS3SignPayloadCheck; text: "Sign request payloads (SHA-256 body hash)" }
-                        CheckBox { id: destS3InsecureHttpCheck; text: "Allow plain HTTP endpoints (insecure)" }
-                        CheckBox { id: destS3InsecureTlsCheck; text: "Skip TLS certificate verification (insecure)" }
-                        TextField { id: destS3CaCertField; Layout.fillWidth: true; placeholderText: "CA Certificate Path (optional)" }
+                        TextField { id: destS3BucketField; Layout.fillWidth: true; placeholderText: "Bucket"; onTextEdited: parent.markDirty() }
+                        TextField { id: destS3RegionField; Layout.fillWidth: true; placeholderText: "Region (e.g. us-east-1)"; onTextEdited: parent.markDirty() }
+                        TextField { id: destS3KeyPrefixField; Layout.fillWidth: true; placeholderText: "Key Prefix (optional)"; onTextEdited: parent.markDirty() }
+                        CheckBox { id: destS3SignPayloadCheck; text: "Sign request payloads (SHA-256 body hash)"; onToggled: parent.markDirty() }
+                        CheckBox { id: destS3InsecureHttpCheck; text: "Allow plain HTTP endpoints (insecure)"; onToggled: parent.markDirty() }
+                        CheckBox { id: destS3InsecureTlsCheck; text: "Skip TLS certificate verification (insecure)"; onToggled: parent.markDirty() }
+                        TextField { id: destS3CaCertField; Layout.fillWidth: true; placeholderText: "CA Certificate Path (optional)"; onTextEdited: parent.markDirty() }
 
                         Button {
                             text: page.targetVerifying ? "Verifying..." : "Save & Verify Destination"
@@ -1107,11 +1116,13 @@ Page {
 
         var s = backend.checkProviderCredentials(src, srcTok)
         if (!s.ok) {
+            phase = "config"
             setValidation("Source (" + providerLabel(src) + "): " + s.message, true)
             return
         }
         var d = backend.checkProviderCredentials(dst, dstTok)
         if (!d.ok) {
+            phase = "config"
             setValidation("Destination (" + providerLabel(dst) + "): " + d.message, true)
             return
         }

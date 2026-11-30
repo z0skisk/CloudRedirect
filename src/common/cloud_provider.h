@@ -138,6 +138,9 @@ public:
     // Retrieve canonical identity for the configured account/bucket/folder.
     // Returns false when unsupported or the lookup fails.
     virtual bool GetAccountIdentity(AccountIdentity& /*out*/) { return false; }
+
+    // Hint for config-only / CLI commands to skip optional network probes at Init().
+    virtual void SetSkipStartupProbe(bool /*skip*/) {}
 };
 
 std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name);

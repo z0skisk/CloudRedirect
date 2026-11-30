@@ -2146,6 +2146,17 @@ QString Backend::resolveTokenPath(const QString &provider) const
     return defaultTokenPath(provider);
 }
 
+static QByteArray extractLastJsonLine(const QByteArray &out)
+{
+    const QList<QByteArray> lines = out.split('\n');
+    for (int i = lines.size() - 1; i >= 0; --i) {
+        const QByteArray trimmed = lines[i].trimmed();
+        if (trimmed.startsWith('{'))
+            return trimmed;
+    }
+    return out.trimmed();
+}
+
 static bool writeSecretFileAtomic(const QString &path, const QByteArray &data)
 {
     QDir().mkpath(QFileInfo(path).absolutePath());
@@ -2307,9 +2318,7 @@ void Backend::fetchAccountInfo(const QString &role, const QString &provider,
         const QByteArray out = proc->readAllStandardOutput();
         proc->deleteLater();
 
-        QByteArray json = out;
-        int brace = out.lastIndexOf('{');
-        if (brace >= 0) json = out.mid(brace);
+        QByteArray json = extractLastJsonLine(out);
 
         QJsonParseError perr;
         QJsonDocument doc = QJsonDocument::fromJson(json, &perr);
@@ -2410,11 +2419,12 @@ void Backend::saveAndVerifyMigrationTargetR2(const QString &accountId,
     if (!keyPrefix.trimmed().isEmpty()) o["key_prefix"] = keyPrefix.trimmed();
     if (!endpoint.trimmed().isEmpty())  o["endpoint"]   = endpoint.trimmed();
 
-    if (!writeSecretFileAtomic(stagingPath, QJsonDocument(o).toJson())) {
+    const QString tempPath = stagingPath + ".verify.tmp";
+    if (!writeSecretFileAtomic(tempPath, QJsonDocument(o).toJson())) {
         emit migrationTargetVerifyFinished("r2", false, "Failed to save staging credentials.");
         return;
     }
-    verifyMigrationTargetConnection("r2", stagingPath);
+    verifyMigrationTargetConnection("r2", tempPath, stagingPath);
 }
 
 void Backend::saveAndVerifyMigrationTargetS3(const QString &accessKeyId,
@@ -2467,14 +2477,17 @@ void Backend::saveAndVerifyMigrationTargetS3(const QString &accessKeyId,
     if (allowInsecureTls)                o["allow_insecure_tls"] = true;
     if (!caCertPath.trimmed().isEmpty()) o["ca_cert_path"] = caCertPath.trimmed();
 
-    if (!writeSecretFileAtomic(stagingPath, QJsonDocument(o).toJson())) {
+    const QString tempPath = stagingPath + ".verify.tmp";
+    if (!writeSecretFileAtomic(tempPath, QJsonDocument(o).toJson())) {
         emit migrationTargetVerifyFinished("s3", false, "Failed to save staging credentials.");
         return;
     }
-    verifyMigrationTargetConnection("s3", stagingPath);
+    verifyMigrationTargetConnection("s3", tempPath, stagingPath);
 }
 
-void Backend::verifyMigrationTargetConnection(const QString &provider, const QString &stagingPath)
+void Backend::verifyMigrationTargetConnection(const QString &provider,
+                                              const QString &tempPath,
+                                              const QString &stagingPath)
 {
     if (m_targetVerifyProc) {
         m_targetVerifyProc->disconnect(this);
@@ -2485,6 +2498,7 @@ void Backend::verifyMigrationTargetConnection(const QString &provider, const QSt
 
     QString cli = cliExecutablePath();
     if (cli.isEmpty()) {
+        QFile::remove(tempPath);
         emit migrationTargetVerifyFinished(provider, false,
             "CLI not available. Deploy CloudRedirect first.");
         return;
@@ -2496,39 +2510,43 @@ void Backend::verifyMigrationTargetConnection(const QString &provider, const QSt
 
     auto *timeout = new QTimer(proc);
     timeout->setSingleShot(true);
-    connect(timeout, &QTimer::timeout, this, [this, proc, provider]() {
+    connect(timeout, &QTimer::timeout, this, [this, proc, provider, tempPath]() {
         if (proc != m_targetVerifyProc) return;
         m_targetVerifyProc = nullptr;
         proc->disconnect(this);
         proc->kill();
         proc->deleteLater();
+        QFile::remove(tempPath);
         emit migrationTargetVerifyFinished(provider, false,
             "Timed out reaching the destination endpoint.");
     });
     timeout->start(30000);
 
-    connect(proc, &QProcess::errorOccurred, this, [this, proc, provider](QProcess::ProcessError) {
+    connect(proc, &QProcess::errorOccurred, this, [this, proc, provider, tempPath](QProcess::ProcessError) {
         if (proc != m_targetVerifyProc) return;
         m_targetVerifyProc = nullptr;
+        QFile::remove(tempPath);
         emit migrationTargetVerifyFinished(provider, false, "Failed to launch CLI: " + proc->errorString());
         proc->deleteLater();
     });
 
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, proc, provider, timeout](int exitCode, QProcess::ExitStatus) {
-        if (proc != m_targetVerifyProc) return;
+            this, [this, proc, provider, timeout, tempPath, stagingPath](int exitCode, QProcess::ExitStatus) {
+        if (proc != m_targetVerifyProc) {
+            QFile::remove(tempPath);
+            return;
+        }
         timeout->stop();
         m_targetVerifyProc = nullptr;
         const QByteArray out = proc->readAllStandardOutput();
         proc->deleteLater();
 
-        QByteArray json = out;
-        int brace = out.lastIndexOf('{');
-        if (brace >= 0) json = out.mid(brace);
+        QByteArray json = extractLastJsonLine(out);
 
         QJsonParseError perr;
         QJsonDocument doc = QJsonDocument::fromJson(json, &perr);
         if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+            QFile::remove(tempPath);
             emit migrationTargetVerifyFinished(provider, false,
                 exitCode == 0 ? "Could not reach destination endpoint."
                               : "Connection test failed (exit " + QString::number(exitCode) + ").");
@@ -2536,8 +2554,16 @@ void Backend::verifyMigrationTargetConnection(const QString &provider, const QSt
         }
         QJsonObject o = doc.object();
         if (o.value("success").toBool()) {
+            // Promote verified credentials into stagingPath only after probe succeeds.
+            if (rename(tempPath.toUtf8().constData(), stagingPath.toUtf8().constData()) != 0) {
+                QFile::remove(tempPath);
+                emit migrationTargetVerifyFinished(provider, false,
+                    "Failed to finalize verified staging credentials.");
+                return;
+            }
             emit migrationTargetVerifyFinished(provider, true, QString());
         } else {
+            QFile::remove(tempPath);
             emit migrationTargetVerifyFinished(provider, false,
                 o.value("error").toString("Could not reach destination endpoint."));
         }
@@ -2545,7 +2571,7 @@ void Backend::verifyMigrationTargetConnection(const QString &provider, const QSt
 
     QString prog;
     QStringList args;
-    cliLaunch(cli, {"list-remote-app-ids", provider, "0", "--token", stagingPath}, prog, args);
+    cliLaunch(cli, {"list-remote-app-ids", provider, "0", "--token", tempPath}, prog, args);
     proc->start(prog, args);
 }
 
@@ -2665,9 +2691,7 @@ void Backend::scanProvider(const QString &provider, const QString &tokenPath)
         const QByteArray out = proc->readAllStandardOutput();
         proc->deleteLater();
 
-        QByteArray json = out;
-        int brace = out.lastIndexOf('{');
-        if (brace >= 0) json = out.mid(brace);
+        QByteArray json = extractLastJsonLine(out);
 
         QJsonParseError perr;
         QJsonDocument doc = QJsonDocument::fromJson(json, &perr);
@@ -2977,17 +3001,37 @@ void Backend::handleMigrationLine(const QByteArray &line)
     }
 }
 
+QString Backend::urlToLocalPath(const QString &url) const
+{
+    QUrl u(url);
+    if (u.isLocalFile())
+        return u.toLocalFile();
+    return url;
+}
+
+void Backend::cancelMigrationQueries()
+{
+    auto killSlot = [this](QProcess *&slot) {
+        if (!slot) return;
+        slot->disconnect(this);
+        slot->kill();
+        slot->deleteLater();
+        slot = nullptr;
+    };
+    killSlot(m_scanProc);
+    killSlot(m_srcInfoProc);
+    killSlot(m_dstInfoProc);
+    killSlot(m_targetVerifyProc);
+    QFile::remove(migrationStagingPath("r2") + ".verify.tmp");
+    QFile::remove(migrationStagingPath("s3") + ".verify.tmp");
+}
+
 void Backend::cancelMigration()
 {
     m_migrateCancelled = true;
     cancelMigrationTargetOAuth();
-    if (m_scanProc) {
-        m_scanProc->disconnect(this);
-        m_scanProc->kill();
-        m_scanProc->deleteLater();
-        m_scanProc = nullptr;
-        emit migrationScanFinished(QVariantList(), QString());
-    }
+    cancelMigrationQueries();
+    emit migrationScanFinished(QVariantList(), QString());
     if (m_migrateProc) {
         // Kill promptly so in-flight API calls die.
         m_migrateProc->kill();
@@ -3077,6 +3121,9 @@ bool Backend::promoteMigrationTarget(const QString &provider,
 
     if (isSameProvider && provider != "folder" &&
         !dstTokenPath.isEmpty() && dstTokenPath != resolveTokenPath(provider)) {
+        if (provider == "gdrive" || provider == "onedrive") {
+            OAuthService::clearTokenForPath(dstTokenPath);
+        }
         QFile::remove(dstTokenPath);
     }
 
