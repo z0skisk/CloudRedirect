@@ -1975,6 +1975,57 @@ Tem certeza?</value>
   <data name="Migration_ScanningSource" xml:space="preserve">
     <value>Escaneando provedor de origem...</value>
   </data>
+  <data name="Migration_TargetAccountTitle" xml:space="preserve">
+    <value>Conta de destino</value>
+  </data>
+  <data name="Migration_SignInTarget" xml:space="preserve">
+    <value>Entrar na conta de destino</value>
+  </data>
+  <data name="Migration_ChangeAccount" xml:space="preserve">
+    <value>Trocar conta</value>
+  </data>
+  <data name="Migration_SaveVerifyTarget" xml:space="preserve">
+    <value>Salvar e verificar destino</value>
+  </data>
+  <data name="Migration_SameAccount" xml:space="preserve">
+    <value>O destino é a mesma conta da origem. Escolha uma conta diferente.</value>
+  </data>
+  <data name="Migration_SameFolder" xml:space="preserve">
+    <value>A origem e o destino não podem ser a mesma pasta.</value>
+  </data>
+  <data name="Migration_NeedTargetAccount" xml:space="preserve">
+    <value>Entre ou configure uma conta de destino para migrar dentro do mesmo provedor.</value>
+  </data>
+  <data name="Migration_NeedSourceFolder" xml:space="preserve">
+    <value>Selecione uma pasta de origem para escanear.</value>
+  </data>
+  <data name="Migration_NeedDestFolder" xml:space="preserve">
+    <value>Selecione uma pasta de destino.</value>
+  </data>
+  <data name="Migration_SourceFolder" xml:space="preserve">
+    <value>Pasta de origem</value>
+  </data>
+  <data name="Migration_DestFolder" xml:space="preserve">
+    <value>Pasta de destino</value>
+  </data>
+  <data name="Migration_TargetReady" xml:space="preserve">
+    <value>Destino pronto: {0}</value>
+  </data>
+  <data name="Migration_VerifyingTarget" xml:space="preserve">
+    <value>Verificando destino...</value>
+  </data>
+  <data name="Migration_WaitingForBrowser" xml:space="preserve">
+    <value>Aguardando login no navegador...</value>
+  </data>
+  <data name="Migration_SwitchAnywayConfirm" xml:space="preserve">
+    <value>Alguns arquivos falharam na migração. Deseja trocar a conta ativa para o destino mesmo assim? Não será mais possível tentar novamente automaticamente da conta anterior.</value>
+  </data>
+  <data name="Migration_RestartSteamHint" xml:space="preserve">
+    <value>Se o Steam estiver em execução, reinicie o Steam para usar a nova conta.</value>
+  </data>
+  <data name="Migration_PartialKeepSource" xml:space="preserve">
+    <value>A conta ativa foi mantida sem alterações para que você possa tentar novamente os arquivos com falha.</value>
+  </data>
 
   <data name="Nav_SyncHistory" xml:space="preserve">
     <value>Histórico de sincronização</value>

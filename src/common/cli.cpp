@@ -8,6 +8,7 @@
 #include "local_storage.h"
 #include "pending_ops_journal.h"
 #include "cloud_provider.h"
+#include "cloud_provider_base.h"
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
@@ -55,7 +56,53 @@ static std::string GetConfigDir() {
 #endif
 }
 
-static std::string GetTokenPath(const std::string& provider) {
+static std::string ToLowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+static bool IsFolderProvider(const std::string& provider) {
+    std::string lower = ToLowerAscii(provider);
+    return lower == "folder" || lower == "local";
+}
+
+static bool AreSameProviderKind(const std::string& a, const std::string& b) {
+    if (IsFolderProvider(a) && IsFolderProvider(b)) return true;
+    return ToLowerAscii(a) == ToLowerAscii(b);
+}
+
+static bool ShouldCompareAccountIdentity(const std::string& a, const std::string& b) {
+    if (AreSameProviderKind(a, b)) return true;
+    std::string la = ToLowerAscii(a);
+    std::string lb = ToLowerAscii(b);
+    return (la == "r2" && lb == "s3") || (la == "s3" && lb == "r2");
+}
+
+static std::string CanonicalPathForCompare(const std::string& path) {
+    if (path.empty()) return {};
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(FileUtil::Utf8ToPath(path), ec);
+    std::string norm = ec ? path : FileUtil::PathToUtf8(canon);
+    if (norm.rfind("\\\\?\\", 0) == 0) norm.erase(0, 4);
+    FileUtil::NormalizeSlashesInPlace(norm);
+    while (norm.size() > 1 && norm.back() == '/') {
+#ifdef _WIN32
+        if (norm.size() == 3 && norm[1] == ':') break;
+#endif
+        norm.pop_back();
+    }
+#ifdef _WIN32
+    norm = ToLowerAscii(std::move(norm));
+#endif
+    return norm;
+}
+
+static std::string ReadSyncPath();
+
+static std::string GetTokenPath(const std::string& provider, const std::string& tokenOverride = {}) {
+    if (!tokenOverride.empty()) return tokenOverride;
+    if (IsFolderProvider(provider)) return ReadSyncPath();
+
     std::string configDir = GetConfigDir();
     if (configDir.empty()) return "";
 
@@ -141,30 +188,83 @@ static std::string JsonSuccess() {
     return JsonObject({{"success", JsonBool(true)}});
 }
 
-std::string CmdAuthStatus(const std::string& provider) {
-    std::string tokenPath = GetTokenPath(provider);
+std::string CmdAuthStatus(const std::string& provider, const std::string& tokenOverride) {
+    std::string tokenPath = GetTokenPath(provider, tokenOverride);
     if (tokenPath.empty()) {
-        return JsonError("Cannot determine config directory");
+        return JsonError(IsFolderProvider(provider) ? "No folder path configured"
+                                                    : "Cannot determine config directory");
     }
-    
+
+    if (IsFolderProvider(provider)) {
+        std::error_code ec;
+        bool exists = std::filesystem::is_directory(FileUtil::Utf8ToPath(tokenPath), ec);
+        return JsonObject({
+            {"authenticated", JsonBool(exists && !ec)},
+            {"token_path", JsonString(tokenPath)}
+        });
+    }
+
     auto prov = CreateCloudProvider(provider);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
     }
-    
+
     if (!prov->Init(tokenPath)) {
         return JsonObject({
             {"authenticated", JsonBool(false)},
             {"error", JsonString("Failed to initialize provider")}
         });
     }
-    
+
     bool authenticated = prov->IsAuthenticated();
     prov->Shutdown();
-    
+
     return JsonObject({
         {"authenticated", JsonBool(authenticated)},
         {"token_path", JsonString(tokenPath)}
+    });
+}
+
+std::string CmdAccountInfo(const std::string& provider, const std::string& tokenOverride) {
+    std::string tokenPath = GetTokenPath(provider, tokenOverride);
+    if (tokenPath.empty()) {
+        return JsonError(IsFolderProvider(provider) ? "No folder path configured"
+                                                    : "Cannot determine config directory");
+    }
+
+    if (IsFolderProvider(provider)) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(FileUtil::Utf8ToPath(tokenPath), ec) || ec) {
+            return JsonError("Folder does not exist: " + tokenPath);
+        }
+    }
+
+    auto prov = CreateCloudProvider(provider);
+    if (!prov) {
+        return JsonError("Unknown provider: " + provider);
+    }
+
+    if (!prov->Init(tokenPath)) {
+        return JsonError("Failed to initialize provider");
+    }
+
+    if (!prov->IsAuthenticated()) {
+        prov->Shutdown();
+        return JsonError("Not authenticated");
+    }
+
+    ICloudProvider::AccountIdentity id;
+    bool ok = prov->GetAccountIdentity(id);
+    prov->Shutdown();
+
+    if (!ok || id.id.empty()) {
+        return JsonError("Failed to retrieve account identity");
+    }
+
+    return JsonObject({
+        {"success", JsonBool(true)},
+        {"account_id", JsonString(id.id)},
+        {"account_label", JsonString(id.label)}
     });
 }
 
@@ -234,12 +334,21 @@ std::string CmdListRemoteApps(const std::string& provider, const std::string& ac
     });
 }
 
-std::string CmdListRemoteAppIds(const std::string& provider, const std::string& accountId) {
-    std::string tokenPath = GetTokenPath(provider);
+std::string CmdListRemoteAppIds(const std::string& provider, const std::string& accountId,
+                                const std::string& tokenOverride) {
+    std::string tokenPath = GetTokenPath(provider, tokenOverride);
     if (tokenPath.empty()) {
-        return JsonError("Cannot determine config directory");
+        return JsonError(IsFolderProvider(provider) ? "No folder path configured"
+                                                    : "Cannot determine config directory");
     }
-    
+
+    if (IsFolderProvider(provider)) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(FileUtil::Utf8ToPath(tokenPath), ec) || ec) {
+            return JsonError("Folder does not exist: " + tokenPath);
+        }
+    }
+
     auto prov = CreateCloudProvider(provider);
     if (!prov) {
         return JsonError("Unknown provider: " + provider);
@@ -1026,9 +1135,14 @@ static std::string ReadSyncPath() {
     fclose(f);
 
     Json::Value root = Json::Parse(json);
-    if (root.type == Json::Type::Object && root.has("sync_path") &&
-        root["sync_path"].type == Json::Type::String)
-        return root["sync_path"].str();
+    if (root.type == Json::Type::Object) {
+        if (root.has("sync_path") && root["sync_path"].type == Json::Type::String &&
+            !root["sync_path"].str().empty())
+            return root["sync_path"].str();
+        if (root.has("sync_folder_path") && root["sync_folder_path"].type == Json::Type::String &&
+            !root["sync_folder_path"].str().empty())
+            return root["sync_folder_path"].str();
+    }
     return "";
 }
 
@@ -1082,10 +1196,7 @@ static std::string FindStorageRoot(const std::string& provider) {
     return FindInterceptStorageRoot();
 }
 
-static std::vector<std::string> DiscoverAccountIds(const std::string& provider) {
-    std::string storageRoot = FindStorageRoot(provider);
-    fprintf(stderr, "[scan] provider=%s storage root=%s\n",
-            provider.c_str(), storageRoot.empty() ? "(none)" : storageRoot.c_str());
+static std::vector<std::string> DiscoverAccountIdsInDir(const std::string& storageRoot) {
     if (storageRoot.empty()) return {};
 
     std::vector<std::string> accounts;
@@ -1103,8 +1214,27 @@ static std::vector<std::string> DiscoverAccountIds(const std::string& provider) 
     } catch (...) {}
 
     std::sort(accounts.begin(), accounts.end());
-    fprintf(stderr, "[scan] discovered %zu account(s)\n", accounts.size());
+    fprintf(stderr, "[scan] discovered %zu account(s) in %s\n", accounts.size(), storageRoot.c_str());
     return accounts;
+}
+
+static std::vector<std::string> DiscoverAccountIds(const std::string& provider,
+                                                   const std::string& tokenOverride = {}) {
+    if (IsFolderProvider(provider) && !tokenOverride.empty()) {
+        return DiscoverAccountIdsInDir(tokenOverride);
+    }
+    std::string storageRoot = FindStorageRoot(provider);
+    fprintf(stderr, "[scan] provider=%s storage root=%s\n",
+            provider.c_str(), storageRoot.empty() ? "(none)" : storageRoot.c_str());
+    return DiscoverAccountIdsInDir(storageRoot);
+}
+
+static bool IsValidCloudRedirectPath(const std::string& path) {
+    uint32_t accountId = 0, appId = 0;
+    std::string rel;
+    if (!CloudProviderBase::ParsePath(path, accountId, appId, rel))
+        return false;
+    return accountId != 0 && appId != CloudProviderBase::kNoAppId && !rel.empty();
 }
 
 static bool ListAllFiles(ICloudProvider* prov,
@@ -1114,13 +1244,24 @@ static bool ListAllFiles(ICloudProvider* prov,
                          const std::function<void(const std::string& phase,
                                                   const std::string& message,
                                                   int64_t done, int64_t total,
-                                                  int64_t found)>& onStatus) {
+                                                  int64_t found)>& onStatus,
+                         const std::string& tokenOverride = {}) {
     outFiles.clear();
     outComplete = false;
 
-    // Try flat listing first (works for R2).
+    // Try flat listing first (works for R2, S3, and Folder/Local).
     if (onStatus) onStatus("scanning", "Scanning cloud storage...", -1, -1, -1);
     if (prov->ListChecked("", outFiles, &outComplete)) {
+        if (IsFolderProvider(provider)) {
+            // Skip OS/sync-client metadata (desktop.ini, .DS_Store, .stfolder, etc.)
+            // so migrations to Google Drive / OneDrive only transfer valid layout files.
+            outFiles.erase(
+                std::remove_if(outFiles.begin(), outFiles.end(),
+                               [](const ICloudProvider::FileInfo& fi) {
+                                   return !IsValidCloudRedirectPath(fi.path);
+                               }),
+                outFiles.end());
+        }
         if (onStatus)
             onStatus("scanning", "Found " + std::to_string(outFiles.size()) + " item(s)",
                      -1, -1, static_cast<int64_t>(outFiles.size()));
@@ -1129,7 +1270,7 @@ static bool ListAllFiles(ICloudProvider* prov,
 
     // Flat listing failed — fall back to per-account enumeration.
     if (onStatus) onStatus("discovering", "Discovering accounts...", -1, -1, -1);
-    auto accountIds = DiscoverAccountIds(provider);
+    auto accountIds = DiscoverAccountIds(provider, tokenOverride);
     if (accountIds.empty()) return false;
 
     int64_t acctTotal = static_cast<int64_t>(accountIds.size());
@@ -1165,10 +1306,18 @@ static bool ListAllFiles(ICloudProvider* prov,
     return true;
 }
 
-std::string CmdScanAll(const std::string& provider) {
-    std::string tokenPath = GetTokenPath(provider);
+std::string CmdScanAll(const std::string& provider, const std::string& tokenOverride = {}) {
+    std::string tokenPath = GetTokenPath(provider, tokenOverride);
     if (tokenPath.empty()) {
-        return JsonError("Cannot determine config directory");
+        return JsonError(IsFolderProvider(provider) ? "No folder path configured"
+                                                    : "Cannot determine config directory");
+    }
+
+    if (IsFolderProvider(provider)) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(FileUtil::Utf8ToPath(tokenPath), ec) || ec) {
+            return JsonError("Folder does not exist: " + tokenPath);
+        }
     }
 
     auto prov = CreateCloudProvider(provider);
@@ -1183,11 +1332,12 @@ std::string CmdScanAll(const std::string& provider) {
         return JsonError("Not authenticated");
     }
 
-    // Discover accounts from local storage.
-    auto accountIds = DiscoverAccountIds(provider);
+    // Discover accounts (folder provider scans the source directory itself).
+    auto accountIds = DiscoverAccountIds(provider, tokenPath);
     if (accountIds.empty()) {
         prov->Shutdown();
-        return JsonError("No accounts found in local storage");
+        return JsonError(IsFolderProvider(provider) ? "No cloud data found in source folder"
+                                                    : "No accounts found in local storage");
     }
 
     // For each account, list app folder names (shallow — no file enumeration).
@@ -1220,7 +1370,9 @@ std::string CmdScanAll(const std::string& provider) {
     });
 }
 
-int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
+int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider,
+               const std::string& srcTokenOverride = {},
+               const std::string& dstTokenOverride = {}) {
     // Flush each progress line immediately so the UI can parse in real-time.
     auto emitLine = [](const std::string& json) {
         printf("%s\n", json.c_str());
@@ -1228,17 +1380,40 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
     };
 
     // Resolve token paths for both providers.
-    std::string srcTokenPath = GetTokenPath(srcProvider);
+    std::string srcTokenPath = GetTokenPath(srcProvider, srcTokenOverride);
     if (srcTokenPath.empty()) {
         emitLine(JsonObject({{"type", JsonString("error")},
-                             {"message", JsonString("Cannot determine config directory for source provider")}}));
+                             {"message", JsonString("Cannot determine credential or folder path for source provider")}}));
         return 1;
     }
-    std::string dstTokenPath = GetTokenPath(dstProvider);
+    std::string dstTokenPath = GetTokenPath(dstProvider, dstTokenOverride);
     if (dstTokenPath.empty()) {
         emitLine(JsonObject({{"type", JsonString("error")},
-                             {"message", JsonString("Cannot determine config directory for dest provider")}}));
+                             {"message", JsonString("Cannot determine credential or folder path for dest provider")}}));
         return 1;
+    }
+
+    if (IsFolderProvider(srcProvider)) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(FileUtil::Utf8ToPath(srcTokenPath), ec) || ec) {
+            emitLine(JsonObject({{"type", JsonString("error")},
+                                 {"message", JsonString("Source folder does not exist: " + srcTokenPath)}}));
+            return 1;
+        }
+    }
+
+    // Fast path: refuse same-provider migration when both point to the same file/folder.
+    if (AreSameProviderKind(srcProvider, dstProvider)) {
+        std::string srcCanon = CanonicalPathForCompare(srcTokenPath);
+        std::string dstCanon = CanonicalPathForCompare(dstTokenPath);
+        if (!srcCanon.empty() && srcCanon == dstCanon) {
+            std::string msg = IsFolderProvider(srcProvider)
+                ? "Source and destination point to the same folder"
+                : "Source and destination use the same credentials path";
+            emitLine(JsonObject({{"type", JsonString("error")},
+                                 {"message", JsonString(msg)}}));
+            return 1;
+        }
     }
 
     auto emitStatus = [&emitLine](const std::string& phase, const std::string& message,
@@ -1299,9 +1474,33 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
         return 1;
     }
 
+    // Verify source and destination are distinct accounts/buckets/folders.
+    if (ShouldCompareAccountIdentity(srcProvider, dstProvider)) {
+        emitStatus("authenticating", "Verifying source and destination accounts...", -1, -1, -1);
+        ICloudProvider::AccountIdentity srcId, dstId;
+        bool hasSrcId = src->GetAccountIdentity(srcId) && !srcId.id.empty();
+        bool hasDstId = dst->GetAccountIdentity(dstId) && !dstId.id.empty();
+
+        if (AreSameProviderKind(srcProvider, dstProvider) && (!hasSrcId || !hasDstId)) {
+            src->Shutdown();
+            dst->Shutdown();
+            emitLine(JsonObject({{"type", JsonString("error")},
+                                 {"message", JsonString("Could not verify source and destination are different accounts")}}));
+            return 1;
+        }
+        if (hasSrcId && hasDstId && srcId.id == dstId.id) {
+            src->Shutdown();
+            dst->Shutdown();
+            std::string detail = srcId.label.empty() ? srcId.id : srcId.label;
+            emitLine(JsonObject({{"type", JsonString("error")},
+                                 {"message", JsonString("Source and destination point to the same account (" + detail + ")")}}));
+            return 1;
+        }
+    }
+
     std::vector<ICloudProvider::FileInfo> files;
     bool complete = false;
-    if (!ListAllFiles(src.get(), srcProvider, files, complete, emitStatus)) {
+    if (!ListAllFiles(src.get(), srcProvider, files, complete, emitStatus, srcTokenPath)) {
         src->Shutdown();
         dst->Shutdown();
         emitLine(JsonObject({{"type", JsonString("error")},
@@ -1466,9 +1665,10 @@ bool IsCliMode(int argc, char** argv) {
 static void PrintUsage() {
     fprintf(stderr, "Usage: cloud_redirect --cli <command> [args...]\n");
     fprintf(stderr, "\nCommands:\n");
-    fprintf(stderr, "  auth-status <provider>                    Check authentication status\n");
+    fprintf(stderr, "  auth-status <provider> [--token <path>]                   Check authentication status\n");
+    fprintf(stderr, "  account-info <provider> [--token <path>]                  Retrieve canonical account/bucket/folder identity\n");
     fprintf(stderr, "  list-remote-apps <provider> <account_id>  List apps in cloud (full scan)\n");
-    fprintf(stderr, "  list-remote-app-ids <provider> <account_id>  List app IDs in cloud (fast)\n");
+    fprintf(stderr, "  list-remote-app-ids <provider> <account_id> [--token <path>]  List app IDs in cloud (fast)\n");
     fprintf(stderr, "  list-remote-app-files <provider> <account_id> <app_id>  List every file path in one remote app\n");
     fprintf(stderr, "  delete-remote-app <provider> <account_id> <app_id>  Delete app from cloud\n");
     fprintf(stderr, "  list-blobs <provider> <account_id> <app_id>  List blob files in app\n");
@@ -1482,9 +1682,26 @@ static void PrintUsage() {
     fprintf(stderr, "  prune-local-legacy-metadata <cloud_root>  Remove local legacy metadata siblings where safe\n");
     fprintf(stderr, "  publish-full-manifest <provider> <account_id> <app_id> <cloud_root>  Publish local inventory manifest and CN\n");
     fprintf(stderr, "  gc-blobs <provider> <account_id> <app_id> <cloud_root>  Delete unreferenced SHA blobs from cloud\n");
-    fprintf(stderr, "  scan-all <provider>                                       List all apps across all accounts (single-pass)\n");
-    fprintf(stderr, "  migrate <src_provider> <dst_provider>                     Copy all cloud data from one provider to another\n");
-    fprintf(stderr, "\nProviders: gdrive, onedrive, r2, s3\n");
+    fprintf(stderr, "  scan-all <provider> [--token <path>]                      List all apps across all accounts (single-pass)\n");
+    fprintf(stderr, "  migrate <src_provider> <dst_provider> [--src-token <path>] [--dst-token <path>]  Copy all cloud data\n");
+    fprintf(stderr, "\nProviders: gdrive, onedrive, r2, s3, folder\n");
+}
+
+static bool ParseOptionalTokenFlag(int argc, char** argv, int startIdx,
+                                   std::string& outToken, std::string& outErr) {
+    for (int i = startIdx; i < argc; i++) {
+        if (strcmp(argv[i], "--token") == 0) {
+            if (i + 1 >= argc) {
+                outErr = "--token requires a path argument";
+                return false;
+            }
+            outToken = argv[++i];
+        } else {
+            outErr = std::string("Unknown option: ") + argv[i];
+            return false;
+        }
+    }
+    return true;
 }
 
 int RunCli(int argc, char** argv) {
@@ -1502,7 +1719,24 @@ int RunCli(int argc, char** argv) {
             fprintf(stderr, "Error: auth-status requires <provider>\n");
             return 1;
         }
-        result = CmdAuthStatus(argv[3]);
+        std::string tokenOverride, err;
+        if (!ParseOptionalTokenFlag(argc, argv, 4, tokenOverride, err)) {
+            fprintf(stderr, "Error: %s\n", err.c_str());
+            return 1;
+        }
+        result = CmdAuthStatus(argv[3], tokenOverride);
+    }
+    else if (strcmp(command, "account-info") == 0) {
+        if (argc < 4) {
+            fprintf(stderr, "Error: account-info requires <provider>\n");
+            return 1;
+        }
+        std::string tokenOverride, err;
+        if (!ParseOptionalTokenFlag(argc, argv, 4, tokenOverride, err)) {
+            fprintf(stderr, "Error: %s\n", err.c_str());
+            return 1;
+        }
+        result = CmdAccountInfo(argv[3], tokenOverride);
     }
     else if (strcmp(command, "list-remote-apps") == 0) {
         if (argc < 5) {
@@ -1516,7 +1750,12 @@ int RunCli(int argc, char** argv) {
             fprintf(stderr, "Error: list-remote-app-ids requires <provider> <account_id>\n");
             return 1;
         }
-        result = CmdListRemoteAppIds(argv[3], argv[4]);
+        std::string tokenOverride, err;
+        if (!ParseOptionalTokenFlag(argc, argv, 5, tokenOverride, err)) {
+            fprintf(stderr, "Error: %s\n", err.c_str());
+            return 1;
+        }
+        result = CmdListRemoteAppIds(argv[3], argv[4], tokenOverride);
     }
     else if (strcmp(command, "list-remote-app-files") == 0) {
         if (argc < 6) {
@@ -1618,15 +1857,39 @@ int RunCli(int argc, char** argv) {
             fprintf(stderr, "Error: scan-all requires <provider>\n");
             return 1;
         }
-        result = CmdScanAll(argv[3]);
+        std::string tokenOverride, err;
+        if (!ParseOptionalTokenFlag(argc, argv, 4, tokenOverride, err)) {
+            fprintf(stderr, "Error: %s\n", err.c_str());
+            return 1;
+        }
+        result = CmdScanAll(argv[3], tokenOverride);
     }
     else if (strcmp(command, "migrate") == 0) {
         if (argc < 5) {
             fprintf(stderr, "Error: migrate requires <src_provider> <dst_provider>\n");
             return 1;
         }
+        std::string srcToken, dstToken;
+        for (int i = 5; i < argc; i++) {
+            if (strcmp(argv[i], "--src-token") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --src-token requires a path argument\n");
+                    return 1;
+                }
+                srcToken = argv[++i];
+            } else if (strcmp(argv[i], "--dst-token") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: --dst-token requires a path argument\n");
+                    return 1;
+                }
+                dstToken = argv[++i];
+            } else {
+                fprintf(stderr, "Error: Unknown option: %s\n", argv[i]);
+                return 1;
+            }
+        }
         // migrate streams its own output and returns an exit code directly.
-        return CmdMigrate(argv[3], argv[4]);
+        return CmdMigrate(argv[3], argv[4], srcToken, dstToken);
     }
     else {
         fprintf(stderr, "Unknown command: %s\n", command);

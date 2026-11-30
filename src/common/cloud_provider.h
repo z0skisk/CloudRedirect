@@ -129,6 +129,15 @@ public:
                                const std::string& /*versionId*/) {
         return false;
     }
+
+    struct AccountIdentity {
+        std::string id;    // Canonical unique ID for equality checks
+        std::string label; // Human-readable label (email, bucket@host, path)
+    };
+
+    // Retrieve canonical identity for the configured account/bucket/folder.
+    // Returns false when unsupported or the lookup fails.
+    virtual bool GetAccountIdentity(AccountIdentity& /*out*/) { return false; }
 };
 
 std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name);

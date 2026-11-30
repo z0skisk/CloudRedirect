@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "oauthservice.h"
 #include "utils.h"
 #include <QDir>
 #include <QFile>
@@ -320,7 +321,9 @@ void Backend::loadConfig()
 
     QJsonObject obj = doc.object();
     m_providerName = obj.value("provider").toString("local");
-    m_syncFolderPath = obj.value("sync_folder_path").toString();
+    m_syncFolderPath = obj.value("sync_path").toString();
+    if (m_syncFolderPath.isEmpty())
+        m_syncFolderPath = obj.value("sync_folder_path").toString();
     m_notificationsEnabled = obj.value("notifications_enabled").toBool(true);
     m_statsSyncEnabled = obj.value("stats_sync_enabled").toBool(true);
     m_syncAchievements = obj.value("sync_achievements").toBool(false);
@@ -395,6 +398,7 @@ void Backend::saveConfig()
     }
     
     obj["provider"] = m_providerName;
+    obj["sync_path"] = m_syncFolderPath;
     obj["sync_folder_path"] = m_syncFolderPath;
     obj["notifications_enabled"] = m_notificationsEnabled;
     obj["stats_sync_enabled"] = m_statsSyncEnabled;
@@ -2142,10 +2146,107 @@ QString Backend::resolveTokenPath(const QString &provider) const
     return defaultTokenPath(provider);
 }
 
-QVariantMap Backend::checkProviderCredentials(const QString &provider) const
+static bool writeSecretFileAtomic(const QString &path, const QByteArray &data)
+{
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    const QString tempPath = path + ".tmp";
+    int fd = open(tempPath.toUtf8().constData(),
+                  O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return false;
+
+    qint64 written = 0;
+    while (written < data.size()) {
+        ssize_t n = ::write(fd, data.constData() + written, data.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            unlink(tempPath.toUtf8().constData());
+            return false;
+        }
+        written += n;
+    }
+    ::close(fd);
+
+    if (rename(tempPath.toUtf8().constData(), path.toUtf8().constData()) != 0) {
+        unlink(tempPath.toUtf8().constData());
+        return false;
+    }
+    return true;
+}
+
+QString Backend::migrationStagingPath(const QString &provider) const
+{
+    if (provider == "gdrive")   return crConfigDir() + "/tokens_gdrive_migration.json";
+    if (provider == "onedrive") return crConfigDir() + "/tokens_onedrive_migration.json";
+    if (provider == "r2")       return crConfigDir() + "/migration_dst_r2_credentials.json";
+    if (provider == "s3")       return crConfigDir() + "/migration_dst_s3_credentials.json";
+    return crConfigDir() + "/tokens_" + provider + "_migration.json";
+}
+
+bool Backend::hasMigrationStaging(const QString &provider) const
+{
+    QFileInfo fi(migrationStagingPath(provider));
+    return fi.exists() && fi.size() > 0;
+}
+
+QVariantMap Backend::getMigrationTargetR2() const
 {
     QVariantMap out;
-    QString tokenPath = resolveTokenPath(provider);
+    QFile f(migrationStagingPath("r2"));
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    f.close();
+    if (!doc.isObject()) return out;
+    QJsonObject o = doc.object();
+    out["account_id"]    = o.value("account_id").toString();
+    out["access_key_id"] = o.value("access_key_id").toString();
+    out["bucket"]        = o.value("bucket").toString();
+    out["key_prefix"]    = o.value("key_prefix").toString();
+    out["endpoint"]      = o.value("endpoint").toString();
+    out["has_secret"]    = !o.value("secret_access_key").toString().isEmpty();
+    return out;
+}
+
+QVariantMap Backend::getMigrationTargetS3() const
+{
+    QVariantMap out;
+    QFile f(migrationStagingPath("s3"));
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    f.close();
+    if (!doc.isObject()) return out;
+    QJsonObject o = doc.object();
+    out["access_key_id"]       = o.value("access_key_id").toString();
+    out["bucket"]              = o.value("bucket").toString();
+    out["endpoint"]            = o.value("endpoint").toString();
+    out["region"]              = o.value("region").toString();
+    out["key_prefix"]          = o.value("key_prefix").toString();
+    out["sign_payload"]        = o.value("sign_payload").toBool(false);
+    out["allow_insecure_http"] = o.value("allow_insecure_http").toBool(false);
+    out["allow_insecure_tls"]  = o.value("allow_insecure_tls").toBool(false);
+    out["ca_cert_path"]        = o.value("ca_cert_path").toString();
+    out["has_secret"]          = !o.value("secret_access_key").toString().isEmpty();
+    return out;
+}
+
+QVariantMap Backend::checkProviderCredentials(const QString &provider,
+                                              const QString &tokenPathOverride) const
+{
+    QVariantMap out;
+    if (provider == "folder") {
+        QString folderPath = tokenPathOverride.isEmpty() ? m_syncFolderPath : tokenPathOverride;
+        if (folderPath.trimmed().isEmpty()) {
+            out["ok"] = false;
+            out["message"] = "Folder path is empty";
+            return out;
+        }
+        out["ok"] = true;
+        out["message"] = "Folder ready";
+        return out;
+    }
+
+    QString tokenPath = tokenPathOverride.isEmpty() ? resolveTokenPath(provider) : tokenPathOverride;
     if (tokenPath.isEmpty()) {
         out["ok"] = false;
         out["message"] = "Cannot determine credential path";
@@ -2165,6 +2266,287 @@ QVariantMap Backend::checkProviderCredentials(const QString &provider) const
     out["ok"] = true;
     out["message"] = "Credentials found";
     return out;
+}
+
+void Backend::fetchAccountInfo(const QString &role, const QString &provider,
+                               const QString &tokenPath)
+{
+    QProcess *&slot = (role == "dst") ? m_dstInfoProc : m_srcInfoProc;
+    if (slot) {
+        slot->disconnect(this);
+        slot->kill();
+        slot->deleteLater();
+        slot = nullptr;
+    }
+
+    QString cli = cliExecutablePath();
+    if (cli.isEmpty()) {
+        emit migrationAccountInfoFinished(role, false, QString(), QString(),
+            "CLI executable not available.");
+        return;
+    }
+
+    auto *proc = new QProcess(this);
+    slot = proc;
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+
+    connect(proc, &QProcess::errorOccurred, this, [this, proc, role](QProcess::ProcessError) {
+        QProcess *&s = (role == "dst") ? m_dstInfoProc : m_srcInfoProc;
+        if (proc != s) return;
+        s = nullptr;
+        emit migrationAccountInfoFinished(role, false, QString(), QString(),
+            "Failed to launch CLI: " + proc->errorString());
+        proc->deleteLater();
+    });
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc, role](int exitCode, QProcess::ExitStatus) {
+        QProcess *&s = (role == "dst") ? m_dstInfoProc : m_srcInfoProc;
+        if (proc != s) return;
+        s = nullptr;
+        const QByteArray out = proc->readAllStandardOutput();
+        proc->deleteLater();
+
+        QByteArray json = out;
+        int brace = out.lastIndexOf('{');
+        if (brace >= 0) json = out.mid(brace);
+
+        QJsonParseError perr;
+        QJsonDocument doc = QJsonDocument::fromJson(json, &perr);
+        if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+            emit migrationAccountInfoFinished(role, false, QString(), QString(),
+                exitCode == 0 ? "Invalid CLI response" : "CLI exited with code " + QString::number(exitCode));
+            return;
+        }
+        QJsonObject o = doc.object();
+        if (exitCode == 0 && o.value("success").toBool()) {
+            emit migrationAccountInfoFinished(role, true,
+                o.value("account_id").toString(),
+                o.value("account_label").toString(),
+                QString());
+        } else {
+            emit migrationAccountInfoFinished(role, false, QString(), QString(),
+                o.value("error").toString("Failed to retrieve account info"));
+        }
+    });
+
+    QStringList cliArgs{"account-info", provider};
+    if (!tokenPath.isEmpty()) {
+        cliArgs << "--token" << tokenPath;
+    }
+    QString prog;
+    QStringList args;
+    cliLaunch(cli, cliArgs, prog, args);
+    proc->start(prog, args);
+}
+
+void Backend::startMigrationTargetOAuth(const QString &provider)
+{
+    if (provider != "gdrive" && provider != "onedrive") {
+        emit migrationTargetAuthFinished(provider, false, "Unsupported OAuth provider: " + provider);
+        return;
+    }
+    if (!m_migrationOAuth) {
+        m_migrationOAuth = new OAuthService(this);
+        connect(m_migrationOAuth, &OAuthService::statusMessage,
+                this, &Backend::migrationTargetAuthStatus);
+        connect(m_migrationOAuth, &OAuthService::browserFailed,
+                this, &Backend::migrationTargetBrowserFailed);
+        connect(m_migrationOAuth, &OAuthService::authSucceeded,
+                this, [this](const QString &prov) {
+            emit migrationTargetAuthFinished(prov, true, QString());
+        });
+        connect(m_migrationOAuth, &OAuthService::authFailed,
+                this, [this](const QString &prov, const QString &err) {
+            emit migrationTargetAuthFinished(prov, false, err);
+        });
+    }
+    m_migrationOAuth->startAuth(provider, migrationStagingPath(provider), /*selectAccount=*/true);
+}
+
+void Backend::cancelMigrationTargetOAuth()
+{
+    if (m_migrationOAuth)
+        m_migrationOAuth->cancel();
+}
+
+void Backend::saveAndVerifyMigrationTargetR2(const QString &accountId,
+                                             const QString &accessKeyId,
+                                             const QString &secretAccessKey,
+                                             const QString &bucket,
+                                             const QString &keyPrefix,
+                                             const QString &endpoint)
+{
+    const QString acct   = accountId.trimmed();
+    const QString access = accessKeyId.trimmed();
+    QString secret       = secretAccessKey.trimmed();
+    const QString buck   = bucket.trimmed();
+
+    if (acct.isEmpty() || access.isEmpty() || buck.isEmpty()) {
+        emit migrationTargetVerifyFinished("r2", false, "Account ID, Access Key ID, and Bucket are required.");
+        return;
+    }
+
+    const QString stagingPath = migrationStagingPath("r2");
+    if (secret.isEmpty()) {
+        QFile f(stagingPath);
+        if (f.open(QIODevice::ReadOnly)) {
+            QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+            f.close();
+            if (doc.isObject())
+                secret = doc.object().value("secret_access_key").toString();
+        }
+        if (secret.isEmpty()) {
+            emit migrationTargetVerifyFinished("r2", false, "Secret Access Key is required.");
+            return;
+        }
+    }
+
+    QJsonObject o;
+    o["account_id"]        = acct;
+    o["access_key_id"]     = access;
+    o["secret_access_key"] = secret;
+    o["bucket"]            = buck;
+    if (!keyPrefix.trimmed().isEmpty()) o["key_prefix"] = keyPrefix.trimmed();
+    if (!endpoint.trimmed().isEmpty())  o["endpoint"]   = endpoint.trimmed();
+
+    if (!writeSecretFileAtomic(stagingPath, QJsonDocument(o).toJson())) {
+        emit migrationTargetVerifyFinished("r2", false, "Failed to save staging credentials.");
+        return;
+    }
+    verifyMigrationTargetConnection("r2", stagingPath);
+}
+
+void Backend::saveAndVerifyMigrationTargetS3(const QString &accessKeyId,
+                                             const QString &secretAccessKey,
+                                             const QString &bucket,
+                                             const QString &endpoint,
+                                             const QString &region,
+                                             const QString &keyPrefix,
+                                             bool signPayload,
+                                             bool allowInsecureHttp,
+                                             bool allowInsecureTls,
+                                             const QString &caCertPath)
+{
+    const QString access = accessKeyId.trimmed();
+    QString secret       = secretAccessKey.trimmed();
+    const QString buck   = bucket.trimmed();
+    const QString ep     = endpoint.trimmed();
+    const QString reg    = region.trimmed();
+
+    if (access.isEmpty() || buck.isEmpty() || ep.isEmpty() || reg.isEmpty()) {
+        emit migrationTargetVerifyFinished("s3", false,
+            "Endpoint, Access Key ID, Bucket, and Region are required.");
+        return;
+    }
+
+    const QString stagingPath = migrationStagingPath("s3");
+    if (secret.isEmpty()) {
+        QFile f(stagingPath);
+        if (f.open(QIODevice::ReadOnly)) {
+            QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+            f.close();
+            if (doc.isObject())
+                secret = doc.object().value("secret_access_key").toString();
+        }
+        if (secret.isEmpty()) {
+            emit migrationTargetVerifyFinished("s3", false, "Secret Access Key is required.");
+            return;
+        }
+    }
+
+    QJsonObject o;
+    o["access_key_id"]     = access;
+    o["secret_access_key"] = secret;
+    o["bucket"]            = buck;
+    o["endpoint"]          = ep;
+    o["region"]            = reg;
+    if (!keyPrefix.trimmed().isEmpty())  o["key_prefix"] = keyPrefix.trimmed();
+    if (signPayload)                     o["sign_payload"] = true;
+    if (allowInsecureHttp)               o["allow_insecure_http"] = true;
+    if (allowInsecureTls)                o["allow_insecure_tls"] = true;
+    if (!caCertPath.trimmed().isEmpty()) o["ca_cert_path"] = caCertPath.trimmed();
+
+    if (!writeSecretFileAtomic(stagingPath, QJsonDocument(o).toJson())) {
+        emit migrationTargetVerifyFinished("s3", false, "Failed to save staging credentials.");
+        return;
+    }
+    verifyMigrationTargetConnection("s3", stagingPath);
+}
+
+void Backend::verifyMigrationTargetConnection(const QString &provider, const QString &stagingPath)
+{
+    if (m_targetVerifyProc) {
+        m_targetVerifyProc->disconnect(this);
+        m_targetVerifyProc->kill();
+        m_targetVerifyProc->deleteLater();
+        m_targetVerifyProc = nullptr;
+    }
+
+    QString cli = cliExecutablePath();
+    if (cli.isEmpty()) {
+        emit migrationTargetVerifyFinished(provider, false,
+            "CLI not available. Deploy CloudRedirect first.");
+        return;
+    }
+
+    auto *proc = new QProcess(this);
+    m_targetVerifyProc = proc;
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+
+    auto *timeout = new QTimer(proc);
+    timeout->setSingleShot(true);
+    connect(timeout, &QTimer::timeout, this, [this, proc, provider]() {
+        if (proc != m_targetVerifyProc) return;
+        m_targetVerifyProc = nullptr;
+        proc->disconnect(this);
+        proc->kill();
+        proc->deleteLater();
+        emit migrationTargetVerifyFinished(provider, false,
+            "Timed out reaching the destination endpoint.");
+    });
+    timeout->start(30000);
+
+    connect(proc, &QProcess::errorOccurred, this, [this, proc, provider](QProcess::ProcessError) {
+        if (proc != m_targetVerifyProc) return;
+        m_targetVerifyProc = nullptr;
+        emit migrationTargetVerifyFinished(provider, false, "Failed to launch CLI: " + proc->errorString());
+        proc->deleteLater();
+    });
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, proc, provider, timeout](int exitCode, QProcess::ExitStatus) {
+        if (proc != m_targetVerifyProc) return;
+        timeout->stop();
+        m_targetVerifyProc = nullptr;
+        const QByteArray out = proc->readAllStandardOutput();
+        proc->deleteLater();
+
+        QByteArray json = out;
+        int brace = out.lastIndexOf('{');
+        if (brace >= 0) json = out.mid(brace);
+
+        QJsonParseError perr;
+        QJsonDocument doc = QJsonDocument::fromJson(json, &perr);
+        if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+            emit migrationTargetVerifyFinished(provider, false,
+                exitCode == 0 ? "Could not reach destination endpoint."
+                              : "Connection test failed (exit " + QString::number(exitCode) + ").");
+            return;
+        }
+        QJsonObject o = doc.object();
+        if (o.value("success").toBool()) {
+            emit migrationTargetVerifyFinished(provider, true, QString());
+        } else {
+            emit migrationTargetVerifyFinished(provider, false,
+                o.value("error").toString("Could not reach destination endpoint."));
+        }
+    });
+
+    QString prog;
+    QStringList args;
+    cliLaunch(cli, {"list-remote-app-ids", provider, "0", "--token", stagingPath}, prog, args);
+    proc->start(prog, args);
 }
 
 // Locate the deployed CLI (crDataDir()/cloud_redirect_cli). It's a 32-bit
@@ -2247,7 +2629,7 @@ void Backend::appendCliLog(const QString &context, const QString &text) const
     }
 }
 
-void Backend::scanProvider(const QString &provider)
+void Backend::scanProvider(const QString &provider, const QString &tokenPath)
 {
     // Cancel any previous scan.
     if (m_scanProc) {
@@ -2283,8 +2665,12 @@ void Backend::scanProvider(const QString &provider)
         const QByteArray out = proc->readAllStandardOutput();
         proc->deleteLater();
 
+        QByteArray json = out;
+        int brace = out.lastIndexOf('{');
+        if (brace >= 0) json = out.mid(brace);
+
         QJsonParseError perr;
-        QJsonDocument doc = QJsonDocument::fromJson(out, &perr);
+        QJsonDocument doc = QJsonDocument::fromJson(json, &perr);
         if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
             emit migrationScanFinished(QVariantList(),
                 exitCode == 0 ? "Invalid CLI response" : "CLI exited with code " + QString::number(exitCode));
@@ -2330,9 +2716,13 @@ void Backend::scanProvider(const QString &provider)
         emit migrationScanFinished(apps, QString());
     });
 
+    QStringList cliArgs{"scan-all", provider};
+    if (!tokenPath.isEmpty()) {
+        cliArgs << "--token" << tokenPath;
+    }
     QString scanProg;
     QStringList scanArgs;
-    cliLaunch(cli, {"scan-all", provider}, scanProg, scanArgs);
+    cliLaunch(cli, cliArgs, scanProg, scanArgs);
     proc->start(scanProg, scanArgs);
 }
 
@@ -2420,7 +2810,8 @@ void Backend::testProviderConnection(const QString &provider)
     proc->start(prog, args);
 }
 
-void Backend::startMigration(const QString &src, const QString &dst)
+void Backend::startMigration(const QString &src, const QString &dst,
+                             const QString &srcTokenPath, const QString &dstTokenPath)
 {
     if (m_migrateProc) {
         // A migration is already running; ignore.
@@ -2438,6 +2829,9 @@ void Backend::startMigration(const QString &src, const QString &dst)
     // Reset accumulators.
     m_migrateSrc = src;
     m_migrateDst = dst;
+    m_migrateSrcTokenPath = srcTokenPath;
+    m_migrateDstTokenPath = dstTokenPath;
+    m_migrateIsSameProvider = (src == dst);
     m_migrateBuf.clear();
     m_migrateErr.clear();
     m_migrateCancelled = false;
@@ -2463,8 +2857,6 @@ void Backend::startMigration(const QString &src, const QString &dst)
         }
     });
 
-    // Drain stderr as it arrives so a chatty run can't fill the pipe and stall
-    // the CLI, and so the text survives for the log even on a successful exit.
     connect(proc, &QProcess::readyReadStandardError, this, [this, proc]() {
         if (proc != m_migrateProc) return;
         m_migrateErr += proc->readAllStandardError();
@@ -2481,7 +2873,6 @@ void Backend::startMigration(const QString &src, const QString &dst)
         if (proc != m_migrateProc) return;
         m_migrateProc = nullptr;
 
-        // Flush any trailing buffered line.
         if (!m_migrateBuf.trimmed().isEmpty())
             handleMigrationLine(m_migrateBuf);
         m_migrateBuf.clear();
@@ -2489,17 +2880,12 @@ void Backend::startMigration(const QString &src, const QString &dst)
         m_migrateErr += proc->readAllStandardError();
         const QString stderrText = QString::fromUtf8(m_migrateErr).trimmed();
 
-        // Keep the CLI's diagnostics even when the run reports success, so a
-        // "Completed with errors" summary can be traced to the failing requests.
         if (!stderrText.isEmpty()) {
             appendCliLog(QString("migrate %1 -> %2 (exit %3, failed %4)")
                              .arg(m_migrateSrc, dst).arg(exitCode).arg(m_migFailed),
                          stderrText);
         }
 
-        // A nonzero exit with a "complete" line is partial success (some files
-        // failed) -- NOT fatal. Only surface stderr as a hard error when the
-        // run never completed and no error was streamed.
         if (exitCode != 0 && !m_migCompleted && m_migError.isEmpty() && !m_migrateCancelled) {
             m_migError = stderrText.isEmpty()
                              ? ("CLI exited with code " + QString::number(exitCode))
@@ -2508,29 +2894,40 @@ void Backend::startMigration(const QString &src, const QString &dst)
         proc->deleteLater();
 
         QVariantMap r;
-        r["migrated"]   = m_migMigrated;
-        r["skipped"]    = m_migSkipped;
-        r["failed"]     = m_migFailed;
-        r["totalBytes"] = m_migTotalBytes;
-        r["completed"]  = m_migCompleted;
-        r["cancelled"]  = m_migrateCancelled;
-        r["error"]      = m_migError;
-        r["lastError"]  = m_migLastError;
+        r["migrated"]       = m_migMigrated;
+        r["skipped"]        = m_migSkipped;
+        r["failed"]         = m_migFailed;
+        r["totalBytes"]     = m_migTotalBytes;
+        r["completed"]      = m_migCompleted;
+        r["cancelled"]      = m_migrateCancelled;
+        r["error"]          = m_migError;
+        r["lastError"]      = m_migLastError;
+        r["isSameProvider"] = m_migrateIsSameProvider;
 
-        // Switch to the destination provider once any data moved.
+        // Same-provider: only auto-promote on clean 0-error completion so Retry
+        // can still read from the original source credentials on partial failure.
         bool switched = false;
-        if (!m_migrateCancelled && m_migError.isEmpty() &&
-            (m_migMigrated > 0 || m_migSkipped > 0)) {
-            switched = switchActiveProvider(dst);
+        bool canAutoSwitch = !m_migrateCancelled && m_migError.isEmpty() &&
+                             (m_migMigrated > 0 || m_migSkipped > 0) &&
+                             (!m_migrateIsSameProvider || m_migFailed == 0);
+        if (canAutoSwitch) {
+            switched = promoteMigrationTarget(dst, m_migrateDstTokenPath, m_migrateIsSameProvider);
         }
         r["switched"] = switched;
 
         emit migrationFinished(r);
     });
 
+    QStringList cliArgs{"migrate", src, dst};
+    if (!srcTokenPath.isEmpty()) {
+        cliArgs << "--src-token" << srcTokenPath;
+    }
+    if (!dstTokenPath.isEmpty()) {
+        cliArgs << "--dst-token" << dstTokenPath;
+    }
     QString migProg;
     QStringList migArgs;
-    cliLaunch(cli, {"migrate", src, dst}, migProg, migArgs);
+    cliLaunch(cli, cliArgs, migProg, migArgs);
     proc->start(migProg, migArgs);
 }
 
@@ -2583,6 +2980,7 @@ void Backend::handleMigrationLine(const QByteArray &line)
 void Backend::cancelMigration()
 {
     m_migrateCancelled = true;
+    cancelMigrationTargetOAuth();
     if (m_scanProc) {
         m_scanProc->disconnect(this);
         m_scanProc->kill();
@@ -2596,13 +2994,10 @@ void Backend::cancelMigration()
     }
 }
 
-// Write provider + token_path into config.json, preserving unknown keys.
-bool Backend::switchActiveProvider(const QString &provider)
+bool Backend::promoteMigrationTarget(const QString &provider,
+                                     const QString &dstTokenPath,
+                                     bool isSameProvider)
 {
-    QString tokenPath = resolveTokenPath(provider);
-    if (tokenPath.isEmpty())
-        return false;
-
     const QString configPath = crConfigDir() + "/config.json";
     QJsonObject cfg;
     QFile cf(configPath);
@@ -2612,13 +3007,57 @@ bool Backend::switchActiveProvider(const QString &provider)
         if (d.isObject())
             cfg = d.object();
     }
-    cfg["provider"]   = provider;
-    cfg["token_path"] = tokenPath;
 
-    // Register in token_paths so the resolver survives later switches.
-    QJsonObject tokenPaths = cfg.value("token_paths").toObject();
-    tokenPaths[provider] = tokenPath;
-    cfg["token_paths"] = tokenPaths;
+    if (provider == "folder") {
+        if (dstTokenPath.trimmed().isEmpty())
+            return false;
+        cfg["provider"] = "folder";
+        cfg["sync_path"] = dstTokenPath;
+        cfg["sync_folder_path"] = dstTokenPath;
+        cfg.remove("token_path");
+    } else {
+        QString activePath = resolveTokenPath(provider);
+        if (activePath.isEmpty())
+            return false;
+
+        if (isSameProvider) {
+            if (dstTokenPath.isEmpty() || !QFile::exists(dstTokenPath))
+                return false;
+
+            // Backup previous active credentials (0600).
+            QFile prevFile(activePath);
+            if (prevFile.exists() && prevFile.open(QIODevice::ReadOnly)) {
+                QByteArray prevBytes = prevFile.readAll();
+                prevFile.close();
+                if (!writeSecretFileAtomic(activePath + ".prev", prevBytes))
+                    return false;
+            }
+
+            // Read staged credentials and atomically promote to active slot.
+            QFile stageFile(dstTokenPath);
+            if (!stageFile.open(QIODevice::ReadOnly))
+                return false;
+            QByteArray newBytes = stageFile.readAll();
+            stageFile.close();
+            if (newBytes.isEmpty())
+                return false;
+
+            if (!writeSecretFileAtomic(activePath, newBytes))
+                return false;
+
+            // Sync Secret Service for OAuth providers so LinuxTokenStore::Read
+            // does not return the stale token from libsecret.
+            if (provider == "gdrive" || provider == "onedrive") {
+                OAuthService::storeTokenForPath(activePath, QString::fromUtf8(newBytes));
+            }
+        }
+
+        cfg["provider"]   = provider;
+        cfg["token_path"] = activePath;
+        QJsonObject tokenPaths = cfg.value("token_paths").toObject();
+        tokenPaths[provider] = activePath;
+        cfg["token_paths"] = tokenPaths;
+    }
 
     QDir().mkpath(crConfigDir());
     const QByteArray data = QJsonDocument(cfg).toJson();
@@ -2636,9 +3075,26 @@ bool Backend::switchActiveProvider(const QString &provider)
         }
     }
 
-    // Reflect in the in-memory state + notify QML bindings.
+    if (isSameProvider && provider != "folder" &&
+        !dstTokenPath.isEmpty() && dstTokenPath != resolveTokenPath(provider)) {
+        QFile::remove(dstTokenPath);
+    }
+
+    // Reflect in memory + notify QML bindings.
     m_providerName = provider;
-    m_providerPath = tokenPath;
+    if (provider == "folder") {
+        m_syncFolderPath = dstTokenPath;
+        m_providerAuthenticated = QDir(dstTokenPath).exists();
+    } else {
+        m_providerPath = resolveTokenPath(provider);
+        m_providerAuthenticated = true;
+    }
     emit settingsChanged();
     return true;
+}
+
+// Write provider + token_path into config.json, preserving unknown keys.
+bool Backend::switchActiveProvider(const QString &provider)
+{
+    return promoteMigrationTarget(provider, QString(), false);
 }

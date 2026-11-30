@@ -8,6 +8,7 @@
 #include <QSet>
 
 class QProcess;
+class OAuthService;
 
 class Backend : public QObject
 {
@@ -109,14 +110,50 @@ public:
     Q_INVOKABLE QString activeProvider() const;
     // Human-readable label for a provider key ("gdrive" -> "Google Drive").
     Q_INVOKABLE QString providerLabel(const QString &provider) const;
-    // Pre-flight check that <provider>'s credential file exists and is non-empty.
-    Q_INVOKABLE QVariantMap checkProviderCredentials(const QString &provider) const;
+    // Pre-flight check that <provider>'s credential file or folder exists.
+    Q_INVOKABLE QVariantMap checkProviderCredentials(const QString &provider,
+                                                     const QString &tokenPath = QString()) const;
+    // Staging credential path for same-provider migration destinations.
+    Q_INVOKABLE QString migrationStagingPath(const QString &provider) const;
+    Q_INVOKABLE bool hasMigrationStaging(const QString &provider) const;
+    Q_INVOKABLE QVariantMap getMigrationTargetR2() const;
+    Q_INVOKABLE QVariantMap getMigrationTargetS3() const;
+    // Queries `cli account-info` asynchronously; role is "src" or "dst".
+    Q_INVOKABLE void fetchAccountInfo(const QString &role, const QString &provider,
+                                      const QString &tokenPath = QString());
+    // Dedicated OAuth flow for same-provider migration destination (select_account).
+    Q_INVOKABLE void startMigrationTargetOAuth(const QString &provider);
+    Q_INVOKABLE void cancelMigrationTargetOAuth();
+    // Save R2/S3 credentials to staging and verify connectivity via CLI.
+    Q_INVOKABLE void saveAndVerifyMigrationTargetR2(const QString &accountId,
+                                                    const QString &accessKeyId,
+                                                    const QString &secretAccessKey,
+                                                    const QString &bucket,
+                                                    const QString &keyPrefix,
+                                                    const QString &endpoint);
+    Q_INVOKABLE void saveAndVerifyMigrationTargetS3(const QString &accessKeyId,
+                                                    const QString &secretAccessKey,
+                                                    const QString &bucket,
+                                                    const QString &endpoint,
+                                                    const QString &region,
+                                                    const QString &keyPrefix,
+                                                    bool signPayload,
+                                                    bool allowInsecureHttp,
+                                                    bool allowInsecureTls,
+                                                    const QString &caCertPath);
     // Scans a provider's cloud storage via `cli scan-all`.
-    Q_INVOKABLE void scanProvider(const QString &provider);
+    Q_INVOKABLE void scanProvider(const QString &provider,
+                                  const QString &tokenPath = QString());
     // Verifies a provider can reach its bucket. Emits providerTestFinished.
     Q_INVOKABLE void testProviderConnection(const QString &provider);
     // Runs `cli migrate <src> <dst>`, streaming NDJSON progress.
-    Q_INVOKABLE void startMigration(const QString &src, const QString &dst);
+    Q_INVOKABLE void startMigration(const QString &src, const QString &dst,
+                                    const QString &srcTokenPath = QString(),
+                                    const QString &dstTokenPath = QString());
+    // Promote destination credentials/folder to active (also used for manual switch).
+    Q_INVOKABLE bool promoteMigrationTarget(const QString &provider,
+                                            const QString &dstTokenPath,
+                                            bool isSameProvider);
     // Cancels an in-flight scan or migration.
     Q_INVOKABLE void cancelMigration();
 
@@ -140,6 +177,14 @@ signals:
     void migrationFinished(const QVariantMap &result);
 
     void providerTestFinished(const QString &provider, bool ok, const QString &error);
+    void migrationAccountInfoFinished(const QString &role, bool ok,
+                                      const QString &accountId,
+                                      const QString &accountLabel,
+                                      const QString &error);
+    void migrationTargetAuthStatus(const QString &message);
+    void migrationTargetAuthFinished(const QString &provider, bool ok, const QString &error);
+    void migrationTargetBrowserFailed(const QString &url);
+    void migrationTargetVerifyFinished(const QString &provider, bool ok, const QString &error);
 
 private:
     QString resolveTokenPath(const QString &provider) const;
@@ -147,6 +192,7 @@ private:
     void cliLaunch(const QString &cliPath, const QStringList &cliArgs,
                    QString &program, QStringList &args) const;
     bool switchActiveProvider(const QString &provider);
+    void verifyMigrationTargetConnection(const QString &provider, const QString &stagingPath);
     void handleMigrationLine(const QByteArray &line);
     void appendCliLog(const QString &context, const QString &text) const;
     void loadConfig();
@@ -203,10 +249,17 @@ private:
     QProcess *m_scanProc = nullptr;       // in-flight `scan-all`
     QProcess *m_migrateProc = nullptr;    // in-flight `migrate`
     QProcess *m_testProc = nullptr;       // in-flight connection test
+    QProcess *m_srcInfoProc = nullptr;    // in-flight `account-info` (source)
+    QProcess *m_dstInfoProc = nullptr;    // in-flight `account-info` (dest)
+    QProcess *m_targetVerifyProc = nullptr; // in-flight destination bucket test
+    OAuthService *m_migrationOAuth = nullptr; // isolated OAuth for same-provider target
     QByteArray m_migrateBuf;              // partial NDJSON line buffer
     QByteArray m_migrateErr;              // CLI stderr, kept for the log
     QString m_migrateSrc;
     QString m_migrateDst;
+    QString m_migrateSrcTokenPath;
+    QString m_migrateDstTokenPath;
+    bool m_migrateIsSameProvider = false;
     bool m_migrateCancelled = false;
     // Accumulated result across the stream.
     int m_migMigrated = 0;

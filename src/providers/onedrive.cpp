@@ -779,3 +779,33 @@ bool OneDriveProvider::ListChecked(const std::string& prefix, std::vector<FileIn
     if (outComplete) *outComplete = listComplete;
     return true;
 }
+
+bool OneDriveProvider::GetAccountIdentity(AccountIdentity& out) {
+    out = {};
+    if (!IsAuthenticated()) return false;
+
+    auto r = ApiGet("/v1.0/me/drive?$select=" + UrlEncode("id,owner"));
+    if (r.status != 200) {
+        LOG("[OneDriveProvider] GetAccountIdentity failed: HTTP %d", r.status);
+        return false;
+    }
+
+    auto j = Json::Parse(r.body);
+    if (j.type != Json::Type::Object) return false;
+    std::string driveId = j["id"].str();
+    if (driveId.empty()) return false;
+
+    std::string email;
+    std::string displayName;
+    if (j.has("owner") && j["owner"].has("user")) {
+        const auto& user = j["owner"]["user"];
+        email = user["email"].str();
+        displayName = user["displayName"].str();
+    }
+
+    out.id = "onedrive:" + driveId;
+    if (!email.empty()) out.label = email;
+    else if (!displayName.empty()) out.label = displayName;
+    else out.label = driveId;
+    return true;
+}

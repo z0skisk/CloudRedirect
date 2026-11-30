@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -23,59 +24,101 @@ public partial class MigrationPage : Page
         ("onedrive", "OneDrive"),
         ("r2", "Cloudflare R2"),
         ("s3", "S3 Compatible"),
+        ("folder", "Folder / Local"),
     };
 
     private readonly SteamStoreClient _storeClient = SteamStoreClient.Shared;
     private CancellationTokenSource? _cts;
     private CancellationTokenSource? _scanCts;
+    private CancellationTokenSource? _dstInfoCts;
+    private CancellationTokenSource? _targetAuthCts;
+    private OAuthService? _targetOAuth;
     private Process? _cliProcess;
+
+    private bool _initializing;
+    private bool _isScanning;
+    private bool _isTargetAuthRunning;
+    private bool _isVerifyingTarget;
+
+    private string? _activeProvider; // provider currently written in config.json
+    private List<MigrationAppInfo>? _sourceApps;
+
+    // Source & destination resolved account identities (from CLI `account-info`).
+    private string? _srcAccountId;
+    private string? _srcAccountLabel;
+    private string? _dstAccountId;
+    private string? _dstAccountLabel;
+    private bool _dstTargetVerified;
+
+    // Captured parameters of the last migration run (for Retry / manual Switch).
     private MigrationResult? _lastResult;
     private string? _lastSrc;
     private string? _lastDst;
-    private string? _activeProvider; // provider currently written in config.json
-    private List<MigrationAppInfo>? _sourceApps;
+    private string? _lastSrcTokenPath;
+    private string? _lastDstTokenPath;
+    private string? _lastSrcLabel;
+    private string? _lastDstLabel;
+    private bool _lastWasSameProvider;
 
     public MigrationPage()
     {
         InitializeComponent();
         Loaded += MigrationPage_Loaded;
+        Unloaded += MigrationPage_Unloaded;
     }
 
     // ── Initialization ──────────────────────────────────────────────────
 
     private void MigrationPage_Loaded(object sender, RoutedEventArgs e)
     {
-        SourceCombo.Items.Clear();
-        DestCombo.Items.Clear();
-        foreach (var (key, label) in Providers)
+        _initializing = true;
+        try
         {
-            SourceCombo.Items.Add(new ComboBoxItem { Content = label, Tag = key });
-            DestCombo.Items.Add(new ComboBoxItem { Content = label, Tag = key });
-        }
-
-        // Pre-select source to current configured provider.
-        var config = SteamDetector.ReadConfig();
-        _activeProvider = config?.Provider;
-        if (config != null)
-        {
-            for (int i = 0; i < Providers.Length; i++)
+            SourceCombo.Items.Clear();
+            DestCombo.Items.Clear();
+            foreach (var (key, label) in Providers)
             {
-                if (Providers[i].Key == config.Provider)
-                {
-                    SourceCombo.SelectedIndex = i;
-                    break;
-                }
+                SourceCombo.Items.Add(new ComboBoxItem { Content = label, Tag = key });
+                DestCombo.Items.Add(new ComboBoxItem { Content = label, Tag = key });
             }
+
+            // Pre-select source to current configured provider.
+            var config = SteamDetector.ReadConfig();
+            _activeProvider = config?.Provider;
+            int srcIdx = 0;
+            if (config != null)
+            {
+                string effective = config.Provider == "local" ? "folder" : config.Provider;
+                for (int i = 0; i < Providers.Length; i++)
+                {
+                    if (Providers[i].Key == effective)
+                    {
+                        srcIdx = i;
+                        break;
+                    }
+                }
+                if (!string.IsNullOrEmpty(config.SyncPath))
+                    SourceFolderBox.Text = config.SyncPath;
+            }
+
+            SourceCombo.SelectedIndex = srcIdx;
+            DestCombo.SelectedIndex = srcIdx == 0 ? 1 : 0;
+
+            RefreshActiveProviderBanner();
         }
-        else
+        finally
         {
-            SourceCombo.SelectedIndex = 0;
+            _initializing = false;
         }
 
-        int srcIdx = SourceCombo.SelectedIndex;
-        DestCombo.SelectedIndex = srcIdx == 0 ? 1 : 0;
+        ValidateAndScan();
+    }
 
-        RefreshActiveProviderBanner();
+    private void MigrationPage_Unloaded(object sender, RoutedEventArgs e)
+    {
+        _scanCts?.Cancel();
+        _dstInfoCts?.Cancel();
+        _targetAuthCts?.Cancel();
     }
 
     // Shows which provider the app is currently reading/writing saves through.
@@ -91,11 +134,80 @@ public partial class MigrationPage : Page
         ActiveProviderText.Text = GetProviderLabel(_activeProvider);
     }
 
-    // ── Validation & Source Scanning ────────────────────────────────────
+    // ── Validation, Target Setup & Source Scanning ──────────────────────
+
+    private string? SelectedSourceKey => (SourceCombo?.SelectedItem as ComboBoxItem)?.Tag as string;
+    private string? SelectedDestKey => (DestCombo?.SelectedItem as ComboBoxItem)?.Tag as string;
 
     private void Provider_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_initializing) return;
+        CancelTargetOAuth();
         ValidateAndScan();
+    }
+
+    private void FolderBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_initializing) return;
+        if (SelectedSourceKey == "folder")
+            ValidateAndScan();
+    }
+
+    private void DestFolderBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_initializing) return;
+        if (SelectedDestKey == "folder")
+        {
+            UpdateFolderDestState();
+            UpdateStartButtonState();
+        }
+    }
+
+    private void BrowseSourceFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = S.Get("Migration_SourceFolder"),
+            Multiselect = false,
+        };
+        if (!string.IsNullOrEmpty(SourceFolderBox.Text) && Directory.Exists(SourceFolderBox.Text))
+            dialog.InitialDirectory = SourceFolderBox.Text;
+        if (dialog.ShowDialog() == true)
+        {
+            SourceFolderBox.Text = dialog.FolderName;
+            ValidateAndScan();
+        }
+    }
+
+    private void BrowseDestFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = S.Get("Migration_DestFolder"),
+            Multiselect = false,
+        };
+        if (!string.IsNullOrEmpty(DestFolderBox.Text) && Directory.Exists(DestFolderBox.Text))
+            dialog.InitialDirectory = DestFolderBox.Text;
+        if (dialog.ShowDialog() == true)
+        {
+            DestFolderBox.Text = dialog.FolderName;
+            UpdateFolderDestState();
+            UpdateStartButtonState();
+        }
+    }
+
+    private void DestS3BrowseCaCert_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Select CA Certificate",
+            Filter = "PEM files (*.pem)|*.pem|Certificate files (*.crt;*.cer)|*.crt;*.cer|All files (*.*)|*.*",
+            CheckFileExists = true,
+        };
+        if (!string.IsNullOrEmpty(DestS3CaCertBox.Text) && File.Exists(DestS3CaCertBox.Text))
+            dialog.InitialDirectory = Path.GetDirectoryName(DestS3CaCertBox.Text);
+        if (dialog.ShowDialog() == true)
+            DestS3CaCertBox.Text = dialog.FileName;
     }
 
     private void ValidateAndScan()
@@ -103,30 +215,166 @@ public partial class MigrationPage : Page
         if (SourceCombo == null || DestCombo == null || StartButton == null)
             return;
 
-        string? src = (SourceCombo.SelectedItem as ComboBoxItem)?.Tag as string;
-        string? dst = (DestCombo.SelectedItem as ComboBoxItem)?.Tag as string;
+        string? src = SelectedSourceKey;
+        string? dst = SelectedDestKey;
+
+        _srcAccountId = null;
+        _srcAccountLabel = null;
+        _dstAccountId = null;
+        _dstAccountLabel = null;
+        _dstTargetVerified = false;
+        SetAccountText(SourceAccountText, null);
+        SetAccountText(DestAccountText, null);
+        SetDestTargetStatus(null, isError: false);
 
         if (string.IsNullOrEmpty(src) || string.IsNullOrEmpty(dst))
         {
             StartButton.IsEnabled = false;
             SetValidation("", isError: false);
             HideSourceApps();
+            SourceFolderBorder.Visibility = Visibility.Collapsed;
+            DestTargetBorder.Visibility = Visibility.Collapsed;
             return;
         }
 
-        if (src == dst)
-        {
-            StartButton.IsEnabled = false;
-            SetValidation(S.Get("Migration_SameProvider"), isError: true);
-            HideSourceApps();
-            return;
-        }
+        bool isSameProvider = src == dst;
+        bool srcIsFolder = src == "folder";
+        bool dstIsFolder = dst == "folder";
+
+        // Toggle source folder picker.
+        SourceFolderBorder.Visibility = srcIsFolder ? Visibility.Visible : Visibility.Collapsed;
+
+        // Toggle destination target panel (shown for same-provider or folder destination).
+        bool showDestPanel = isSameProvider || dstIsFolder;
+        DestTargetBorder.Visibility = showDestPanel ? Visibility.Visible : Visibility.Collapsed;
+        DestFolderPanel.Visibility = dstIsFolder ? Visibility.Visible : Visibility.Collapsed;
+        DestOAuthPanel.Visibility = (isSameProvider && dst is "gdrive" or "onedrive")
+            ? Visibility.Visible : Visibility.Collapsed;
+        DestR2Panel.Visibility = (isSameProvider && dst == "r2")
+            ? Visibility.Visible : Visibility.Collapsed;
+        DestS3Panel.Visibility = (isSameProvider && dst == "s3")
+            ? Visibility.Visible : Visibility.Collapsed;
+
+        DestTargetHeader.Text = dstIsFolder
+            ? S.Get("Migration_DestFolder")
+            : S.Get("Migration_TargetAccountTitle");
 
         SetValidation("", isError: false);
-        StartButton.IsEnabled = false; // re-enabled after scan completes
 
-        // Kick off source scan.
-        ScanSourceProvider(src);
+        // Configure destination state.
+        if (dstIsFolder)
+        {
+            UpdateFolderDestState();
+        }
+        else if (isSameProvider && dst is "gdrive" or "onedrive")
+        {
+            DestSignInButton.Content = S.Get("Migration_SignInTarget");
+            DestOAuthStatusText.Text = S.Get("Migration_NeedTargetAccount");
+            var stagingPath = GetStagingPath(dst);
+            if (!string.IsNullOrEmpty(stagingPath) && File.Exists(stagingPath))
+            {
+                VerifyDestinationAccountAsync(dst, stagingPath, isSameProvider: true);
+            }
+        }
+        else if (isSameProvider && dst == "r2")
+        {
+            var stagingPath = GetStagingPath("r2");
+            LoadR2StagingFields(stagingPath);
+            if (!string.IsNullOrEmpty(stagingPath) && File.Exists(stagingPath))
+            {
+                VerifyDestinationAccountAsync("r2", stagingPath, isSameProvider: true);
+            }
+        }
+        else if (isSameProvider && dst == "s3")
+        {
+            var stagingPath = GetStagingPath("s3");
+            LoadS3StagingFields(stagingPath);
+            if (!string.IsNullOrEmpty(stagingPath) && File.Exists(stagingPath))
+            {
+                VerifyDestinationAccountAsync("s3", stagingPath, isSameProvider: true);
+            }
+        }
+        else
+        {
+            // Cross-provider cloud migration: destination uses its configured credentials.
+            _dstTargetVerified = true;
+            var dstToken = ResolveTokenPath(dst);
+            if (!string.IsNullOrEmpty(dstToken) && File.Exists(dstToken))
+            {
+                VerifyDestinationAccountAsync(dst, dstToken, isSameProvider: false);
+            }
+        }
+
+        // Source scan.
+        if (srcIsFolder)
+        {
+            string folderPath = SourceFolderBox.Text?.Trim() ?? "";
+            if (string.IsNullOrEmpty(folderPath))
+            {
+                HideSourceApps();
+                SetValidation(S.Get("Migration_NeedSourceFolder"), isError: false);
+                UpdateStartButtonState();
+                return;
+            }
+            ScanSourceProvider(src, folderPath);
+        }
+        else
+        {
+            ScanSourceProvider(src, ResolveTokenPath(src));
+        }
+
+        UpdateStartButtonState();
+    }
+
+    private void UpdateFolderDestState()
+    {
+        string dstPath = DestFolderBox.Text?.Trim() ?? "";
+        if (string.IsNullOrEmpty(dstPath))
+        {
+            _dstAccountId = null;
+            _dstAccountLabel = null;
+            _dstTargetVerified = false;
+            SetAccountText(DestAccountText, null);
+            SetDestTargetStatus(S.Get("Migration_NeedDestFolder"), isError: false);
+            return;
+        }
+
+        string normDst = NormalizeFolderCompare(dstPath);
+        _dstAccountId = "folder:" + normDst;
+        _dstAccountLabel = dstPath;
+        SetAccountText(DestAccountText, dstPath);
+
+        if (SelectedSourceKey == "folder")
+        {
+            string srcPath = SourceFolderBox.Text?.Trim() ?? "";
+            if (!string.IsNullOrEmpty(srcPath) && NormalizeFolderCompare(srcPath) == normDst)
+            {
+                _dstTargetVerified = false;
+                SetDestTargetStatus(S.Get("Migration_SameFolder"), isError: true);
+                return;
+            }
+        }
+
+        _dstTargetVerified = true;
+        SetDestTargetStatus(S.Format("Migration_TargetReady", dstPath), isError: false);
+    }
+
+    private static string NormalizeFolderCompare(string path)
+    {
+        try
+        {
+            string full = Path.GetFullPath(path).Replace('\\', '/');
+            while (full.Length > 1 && full.EndsWith('/'))
+            {
+                if (full.Length == 3 && full[1] == ':') break;
+                full = full[..^1];
+            }
+            return full.ToLowerInvariant();
+        }
+        catch
+        {
+            return path.Trim().Replace('\\', '/').TrimEnd('/').ToLowerInvariant();
+        }
     }
 
     private void SetValidation(string text, bool isError)
@@ -137,43 +385,151 @@ public partial class MigrationPage : Page
             : (Brush)FindResource("TextFillColorSecondaryBrush");
     }
 
+    private void SetDestTargetStatus(string? text, bool isError)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            DestTargetStatusText.Text = "";
+            DestTargetStatusText.Visibility = Visibility.Collapsed;
+            return;
+        }
+        DestTargetStatusText.Text = text;
+        DestTargetStatusText.Visibility = Visibility.Visible;
+        DestTargetStatusText.Foreground = isError
+            ? new SolidColorBrush(Color.FromRgb(0xE0, 0x40, 0x40))
+            : (Brush)FindResource("TextFillColorSecondaryBrush");
+    }
+
+    private static void SetAccountText(TextBlock block, string? label)
+    {
+        if (string.IsNullOrEmpty(label))
+        {
+            block.Text = "";
+            block.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            block.Text = label;
+            block.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void UpdateStartButtonState()
+    {
+        if (StartButton == null) return;
+        string? src = SelectedSourceKey;
+        string? dst = SelectedDestKey;
+
+        bool hasApps = !_isScanning && _sourceApps != null && _sourceApps.Count > 0;
+        bool busy = _isTargetAuthRunning || _isVerifyingTarget;
+
+        if (!hasApps || busy || string.IsNullOrEmpty(src) || string.IsNullOrEmpty(dst))
+        {
+            StartButton.IsEnabled = false;
+            return;
+        }
+
+        if (dst == "folder")
+        {
+            StartButton.IsEnabled = _dstTargetVerified;
+            return;
+        }
+
+        if (src == dst)
+        {
+            bool sameAccount = !string.IsNullOrEmpty(_srcAccountId) &&
+                               !string.IsNullOrEmpty(_dstAccountId) &&
+                               string.Equals(_srcAccountId, _dstAccountId, StringComparison.Ordinal);
+            StartButton.IsEnabled = _dstTargetVerified && !string.IsNullOrEmpty(_dstAccountId) && !sameAccount;
+            return;
+        }
+
+        // Cross-provider cloud (also guard against R2 <-> S3 pointing to identical bucket+prefix).
+        bool crossSame = !string.IsNullOrEmpty(_srcAccountId) &&
+                         !string.IsNullOrEmpty(_dstAccountId) &&
+                         string.Equals(_srcAccountId, _dstAccountId, StringComparison.Ordinal);
+        StartButton.IsEnabled = !crossSame;
+    }
+
+    private void ReevaluateSameAccountConflict()
+    {
+        string? src = SelectedSourceKey;
+        string? dst = SelectedDestKey;
+        if (string.IsNullOrEmpty(src) || string.IsNullOrEmpty(dst)) return;
+
+        bool conflict = !string.IsNullOrEmpty(_srcAccountId) &&
+                        !string.IsNullOrEmpty(_dstAccountId) &&
+                        string.Equals(_srcAccountId, _dstAccountId, StringComparison.Ordinal);
+
+        if (conflict)
+        {
+            string msg = (src == "folder" && dst == "folder")
+                ? S.Get("Migration_SameFolder")
+                : S.Get("Migration_SameAccount");
+            if (src == dst)
+                SetDestTargetStatus(msg, isError: true);
+            else
+                SetValidation(msg, isError: true);
+        }
+        else if (src == dst && _dstTargetVerified && !string.IsNullOrEmpty(_dstAccountLabel))
+        {
+            SetDestTargetStatus(S.Format("Migration_TargetReady", _dstAccountLabel), isError: false);
+        }
+
+        UpdateStartButtonState();
+    }
+
     private void HideSourceApps()
     {
         _scanCts?.Cancel();
+        _isScanning = false;
         ScanLoadingPanel.Visibility = Visibility.Collapsed;
         SourceAppsHeader.Visibility = Visibility.Collapsed;
         SourceAppList.Visibility = Visibility.Collapsed;
         _sourceApps = null;
     }
 
-    private async void ScanSourceProvider(string provider)
+    private async void ScanSourceProvider(string provider, string? tokenPath)
     {
-        // Cancel any previous scan.
         _scanCts?.Cancel();
         _scanCts = new CancellationTokenSource();
         var token = _scanCts.Token;
 
+        _isScanning = true;
         ScanLoadingPanel.Visibility = Visibility.Visible;
         SourceAppsHeader.Visibility = Visibility.Collapsed;
         SourceAppList.Visibility = Visibility.Collapsed;
-        StartButton.IsEnabled = false;
+        UpdateStartButtonState();
+
+        // Fetch source account identity in parallel so the label appears promptly.
+        var infoTask = Task.Run(() => FetchAccountInfo(provider, tokenPath, token), token);
 
         try
         {
-            var apps = await Task.Run(() => FetchSourceApps(provider, token), token);
-
+            var apps = await Task.Run(() => FetchSourceApps(provider, tokenPath, token), token);
             if (token.IsCancellationRequested) return;
 
+            var info = await infoTask;
+            if (token.IsCancellationRequested) return;
+
+            if (info.Ok)
+            {
+                _srcAccountId = info.AccountId;
+                _srcAccountLabel = info.AccountLabel;
+                SetAccountText(SourceAccountText, info.AccountLabel);
+            }
+
             _sourceApps = apps;
+            _isScanning = false;
             ScanLoadingPanel.Visibility = Visibility.Collapsed;
 
             if (apps.Count == 0)
             {
                 SetValidation("No cloud data found on source provider.", isError: true);
+                ReevaluateSameAccountConflict();
                 return;
             }
 
-            // Show the app list.
             int accountCount = apps.Select(a => a.AccountId).Distinct().Count();
             string header = accountCount > 1
                 ? $"{apps.Count} game(s) across {accountCount} accounts on {GetProviderLabel(provider)}:"
@@ -182,9 +538,8 @@ public partial class MigrationPage : Page
             SourceAppsHeader.Visibility = Visibility.Visible;
             SourceAppList.ItemsSource = apps;
             SourceAppList.Visibility = Visibility.Visible;
-            StartButton.IsEnabled = true;
 
-            // Resolve game names + images in background.
+            ReevaluateSameAccountConflict();
             _ = ResolveGameNamesAsync(apps, token);
         }
         catch (OperationCanceledException) { }
@@ -192,9 +547,432 @@ public partial class MigrationPage : Page
         {
             if (!token.IsCancellationRequested)
             {
+                _isScanning = false;
                 ScanLoadingPanel.Visibility = Visibility.Collapsed;
                 SetValidation($"Scan failed: {ex.Message}", isError: true);
+                UpdateStartButtonState();
             }
+        }
+    }
+
+    private async void VerifyDestinationAccountAsync(string provider, string tokenPath, bool isSameProvider)
+    {
+        _dstInfoCts?.Cancel();
+        _dstInfoCts = new CancellationTokenSource();
+        var token = _dstInfoCts.Token;
+
+        if (isSameProvider)
+        {
+            _isVerifyingTarget = true;
+            SetDestTargetStatus(S.Get("Migration_VerifyingTarget"), isError: false);
+            UpdateStartButtonState();
+        }
+
+        try
+        {
+            var info = await Task.Run(() => FetchAccountInfo(provider, tokenPath, token), token);
+            if (token.IsCancellationRequested) return;
+
+            if (info.Ok)
+            {
+                _dstAccountId = info.AccountId;
+                _dstAccountLabel = info.AccountLabel;
+                SetAccountText(DestAccountText, info.AccountLabel);
+
+                if (isSameProvider)
+                {
+                    _dstTargetVerified = true;
+                    if (provider is "gdrive" or "onedrive")
+                    {
+                        DestSignInButton.Content = S.Get("Migration_ChangeAccount");
+                        DestOAuthStatusText.Text = S.Format("Migration_TargetReady", info.AccountLabel);
+                    }
+                }
+            }
+            else if (isSameProvider)
+            {
+                _dstAccountId = null;
+                _dstAccountLabel = null;
+                _dstTargetVerified = false;
+                SetDestTargetStatus(info.Error, isError: true);
+            }
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && isSameProvider)
+            {
+                _dstTargetVerified = false;
+                SetDestTargetStatus(ex.Message, isError: true);
+            }
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested)
+            {
+                _isVerifyingTarget = false;
+                ReevaluateSameAccountConflict();
+            }
+        }
+    }
+
+    // ── Destination Target Auth (Same-Provider OAuth / R2 / S3) ─────────
+
+    private async void DestSignIn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isTargetAuthRunning) return;
+        string? provider = SelectedDestKey;
+        if (provider is not "gdrive" and not "onedrive") return;
+
+        string stagingPath = GetStagingPath(provider);
+        _isTargetAuthRunning = true;
+        _targetAuthCts = new CancellationTokenSource();
+        _targetOAuth = new OAuthService();
+
+        DestSignInButton.IsEnabled = false;
+        DestCancelAuthButton.Visibility = Visibility.Visible;
+        SourceCombo.IsEnabled = false;
+        DestCombo.IsEnabled = false;
+        DestOAuthStatusText.Text = S.Get("Migration_WaitingForBrowser");
+        SetDestTargetStatus(null, isError: false);
+        UpdateStartButtonState();
+
+        bool ok = false;
+        try
+        {
+            ok = await _targetOAuth.AuthorizeAsync(
+                provider,
+                stagingPath,
+                msg => Dispatcher.BeginInvoke(() => DestOAuthStatusText.Text = msg),
+                _targetAuthCts.Token,
+                selectAccount: true);
+        }
+        catch (OperationCanceledException)
+        {
+            DestOAuthStatusText.Text = S.Get("Migration_NeedTargetAccount");
+        }
+        catch (Exception ex)
+        {
+            SetDestTargetStatus(ex.Message, isError: true);
+        }
+        finally
+        {
+            _targetOAuth?.Dispose();
+            _targetOAuth = null;
+            _targetAuthCts?.Dispose();
+            _targetAuthCts = null;
+            _isTargetAuthRunning = false;
+
+            DestSignInButton.IsEnabled = true;
+            DestCancelAuthButton.Visibility = Visibility.Collapsed;
+            SourceCombo.IsEnabled = true;
+            DestCombo.IsEnabled = true;
+            UpdateStartButtonState();
+        }
+
+        if (ok)
+        {
+            VerifyDestinationAccountAsync(provider, stagingPath, isSameProvider: true);
+        }
+    }
+
+    private void DestCancelAuth_Click(object sender, RoutedEventArgs e)
+    {
+        CancelTargetOAuth();
+    }
+
+    private void CancelTargetOAuth()
+    {
+        try { _targetAuthCts?.Cancel(); } catch { }
+    }
+
+    private async void DestR2SaveVerify_Click(object sender, RoutedEventArgs e)
+    {
+        var accountId = DestR2AccountIdBox.Text?.Trim() ?? "";
+        var accessKey = DestR2AccessKeyBox.Text?.Trim() ?? "";
+        var secretKey = DestR2SecretKeyBox.Password?.Trim() ?? "";
+        var bucket = DestR2BucketBox.Text?.Trim() ?? "";
+        var keyPrefix = DestR2KeyPrefixBox.Text?.Trim() ?? "";
+        var endpoint = DestR2EndpointBox.Text?.Trim() ?? "";
+
+        if (string.IsNullOrEmpty(accountId) || string.IsNullOrEmpty(accessKey) ||
+            string.IsNullOrEmpty(secretKey) || string.IsNullOrEmpty(bucket))
+        {
+            await Dialog.ShowWarningAsync(S.Get("CloudProvider_R2CredTitle"),
+                S.Get("CloudProvider_R2FieldsRequired"));
+            return;
+        }
+
+        string stagingPath = GetStagingPath("r2");
+        var cred = new Dictionary<string, string>
+        {
+            ["account_id"] = accountId,
+            ["access_key_id"] = accessKey,
+            ["secret_access_key"] = secretKey,
+            ["bucket"] = bucket,
+        };
+        if (!string.IsNullOrEmpty(keyPrefix)) cred["key_prefix"] = keyPrefix;
+        if (!string.IsNullOrEmpty(endpoint)) cred["endpoint"] = endpoint;
+
+        var json = JsonSerializer.Serialize(cred, new JsonSerializerOptions { WriteIndented = true });
+        TokenFile.WriteJson(stagingPath, json);
+
+        await VerifyS3CompatibleTargetAsync("r2", stagingPath, DestR2SaveVerifyButton);
+    }
+
+    private async void DestS3SaveVerify_Click(object sender, RoutedEventArgs e)
+    {
+        var endpoint = DestS3EndpointBox.Text?.Trim() ?? "";
+        var accessKey = DestS3AccessKeyBox.Text?.Trim() ?? "";
+        var secretKey = DestS3SecretKeyBox.Password?.Trim() ?? "";
+        var bucket = DestS3BucketBox.Text?.Trim() ?? "";
+        var region = DestS3RegionBox.Text?.Trim() ?? "";
+        var keyPrefix = DestS3KeyPrefixBox.Text?.Trim() ?? "";
+        var caCertPath = DestS3CaCertBox.Text?.Trim() ?? "";
+
+        if (string.IsNullOrEmpty(accessKey) || string.IsNullOrEmpty(secretKey) ||
+            string.IsNullOrEmpty(bucket) || string.IsNullOrEmpty(endpoint) ||
+            string.IsNullOrEmpty(region))
+        {
+            await Dialog.ShowWarningAsync(S.Get("CloudProvider_S3CredTitle"),
+                S.Get("CloudProvider_S3FieldsRequired"));
+            return;
+        }
+
+        string stagingPath = GetStagingPath("s3");
+        var cred = new JsonObject
+        {
+            ["access_key_id"] = accessKey,
+            ["secret_access_key"] = secretKey,
+            ["bucket"] = bucket,
+            ["endpoint"] = endpoint,
+            ["region"] = region,
+        };
+        if (!string.IsNullOrEmpty(keyPrefix)) cred["key_prefix"] = keyPrefix;
+        if (DestS3SignPayloadCheck.IsChecked == true) cred["sign_payload"] = true;
+        if (DestS3InsecureHttpCheck.IsChecked == true) cred["allow_insecure_http"] = true;
+        if (DestS3InsecureTlsCheck.IsChecked == true) cred["allow_insecure_tls"] = true;
+        if (!string.IsNullOrEmpty(caCertPath)) cred["ca_cert_path"] = caCertPath;
+
+        var json = cred.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        TokenFile.WriteJson(stagingPath, json);
+
+        await VerifyS3CompatibleTargetAsync("s3", stagingPath, DestS3SaveVerifyButton);
+    }
+
+    private async Task VerifyS3CompatibleTargetAsync(string provider, string stagingPath, Wpf.Ui.Controls.Button button)
+    {
+        _dstInfoCts?.Cancel();
+        _dstInfoCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = _dstInfoCts.Token;
+
+        _isVerifyingTarget = true;
+        _dstTargetVerified = false;
+        button.IsEnabled = false;
+        SetDestTargetStatus(S.Get("Migration_VerifyingTarget"), isError: false);
+        UpdateStartButtonState();
+
+        try
+        {
+            var info = await Task.Run(() => FetchAccountInfo(provider, stagingPath, token), token);
+            if (token.IsCancellationRequested) return;
+            if (!info.Ok)
+            {
+                SetDestTargetStatus(info.Error ?? "Failed to read destination credentials", isError: true);
+                return;
+            }
+
+            _dstAccountId = info.AccountId;
+            _dstAccountLabel = info.AccountLabel;
+            SetAccountText(DestAccountText, info.AccountLabel);
+
+            if (!string.IsNullOrEmpty(_srcAccountId) &&
+                string.Equals(_srcAccountId, _dstAccountId, StringComparison.Ordinal))
+            {
+                SetDestTargetStatus(S.Get("Migration_SameAccount"), isError: true);
+                return;
+            }
+
+            // Real bucket connectivity probe using the staging credentials file.
+            var (connOk, connErr) = await Task.Run(() => TestTargetConnection(provider, stagingPath, token), token);
+            if (token.IsCancellationRequested) return;
+            if (!connOk)
+            {
+                SetDestTargetStatus(S.Format("CloudProvider_TestFailed", connErr ?? "Connection failed"), isError: true);
+                return;
+            }
+
+            _dstTargetVerified = true;
+            SetDestTargetStatus(S.Format("Migration_TargetReady", info.AccountLabel), isError: false);
+        }
+        catch (OperationCanceledException)
+        {
+            SetDestTargetStatus("Verification timed out.", isError: true);
+        }
+        catch (Exception ex)
+        {
+            SetDestTargetStatus(ex.Message, isError: true);
+        }
+        finally
+        {
+            _isVerifyingTarget = false;
+            button.IsEnabled = true;
+            ReevaluateSameAccountConflict();
+        }
+    }
+
+    private void LoadR2StagingFields(string path)
+    {
+        DestR2AccountIdBox.Text = "";
+        DestR2AccessKeyBox.Text = "";
+        DestR2SecretKeyBox.Password = "";
+        DestR2BucketBox.Text = "";
+        DestR2KeyPrefixBox.Text = "";
+        DestR2EndpointBox.Text = "";
+
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+        try
+        {
+            var json = TokenFile.ReadJson(path);
+            if (string.IsNullOrEmpty(json)) return;
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("account_id", out var a)) DestR2AccountIdBox.Text = a.GetString() ?? "";
+            if (root.TryGetProperty("access_key_id", out var ak)) DestR2AccessKeyBox.Text = ak.GetString() ?? "";
+            if (root.TryGetProperty("secret_access_key", out var sk)) DestR2SecretKeyBox.Password = sk.GetString() ?? "";
+            if (root.TryGetProperty("bucket", out var b)) DestR2BucketBox.Text = b.GetString() ?? "";
+            if (root.TryGetProperty("key_prefix", out var kp)) DestR2KeyPrefixBox.Text = kp.GetString() ?? "";
+            if (root.TryGetProperty("endpoint", out var ep)) DestR2EndpointBox.Text = ep.GetString() ?? "";
+        }
+        catch { }
+    }
+
+    private void LoadS3StagingFields(string path)
+    {
+        DestS3EndpointBox.Text = "";
+        DestS3AccessKeyBox.Text = "";
+        DestS3SecretKeyBox.Password = "";
+        DestS3BucketBox.Text = "";
+        DestS3RegionBox.Text = "";
+        DestS3KeyPrefixBox.Text = "";
+        DestS3CaCertBox.Text = "";
+        DestS3SignPayloadCheck.IsChecked = false;
+        DestS3InsecureHttpCheck.IsChecked = false;
+        DestS3InsecureTlsCheck.IsChecked = false;
+
+        if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+        try
+        {
+            var json = TokenFile.ReadJson(path);
+            if (string.IsNullOrEmpty(json)) return;
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("endpoint", out var ep)) DestS3EndpointBox.Text = ep.GetString() ?? "";
+            if (root.TryGetProperty("access_key_id", out var ak)) DestS3AccessKeyBox.Text = ak.GetString() ?? "";
+            if (root.TryGetProperty("secret_access_key", out var sk)) DestS3SecretKeyBox.Password = sk.GetString() ?? "";
+            if (root.TryGetProperty("bucket", out var b)) DestS3BucketBox.Text = b.GetString() ?? "";
+            if (root.TryGetProperty("region", out var r)) DestS3RegionBox.Text = r.GetString() ?? "";
+            if (root.TryGetProperty("key_prefix", out var kp)) DestS3KeyPrefixBox.Text = kp.GetString() ?? "";
+            if (root.TryGetProperty("ca_cert_path", out var ca)) DestS3CaCertBox.Text = ca.GetString() ?? "";
+            DestS3SignPayloadCheck.IsChecked = root.TryGetProperty("sign_payload", out var sp) && sp.ValueKind == JsonValueKind.True;
+            DestS3InsecureHttpCheck.IsChecked = root.TryGetProperty("allow_insecure_http", out var ih) && ih.ValueKind == JsonValueKind.True;
+            DestS3InsecureTlsCheck.IsChecked = root.TryGetProperty("allow_insecure_tls", out var it) && it.ValueKind == JsonValueKind.True;
+        }
+        catch { }
+    }
+
+    // ── CLI helpers ─────────────────────────────────────────────────────
+
+    private static (int ExitCode, string Stdout, string Stderr) RunCliCommand(
+        IEnumerable<string> args, CancellationToken cancel)
+    {
+        string? cliPath = EmbeddedCli.EnsureExtracted();
+        if (string.IsNullOrEmpty(cliPath) || !File.Exists(cliPath))
+            throw new InvalidOperationException("CLI not available");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = cliPath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        foreach (var arg in args)
+            psi.ArgumentList.Add(arg);
+
+        using var process = new Process { StartInfo = psi };
+        process.Start();
+        using var reg = cancel.Register(() =>
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+        });
+
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        string output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        string stderr = stderrTask.GetAwaiter().GetResult();
+        cancel.ThrowIfCancellationRequested();
+
+        return (process.ExitCode, output, stderr);
+    }
+
+    private static string ExtractLastJsonObject(string text)
+    {
+        int brace = text.LastIndexOf('{');
+        return brace >= 0 ? text[brace..] : text;
+    }
+
+    private sealed record AccountInfoResult(bool Ok, string? AccountId, string? AccountLabel, string? Error);
+
+    private static AccountInfoResult FetchAccountInfo(string provider, string? tokenPath, CancellationToken cancel)
+    {
+        try
+        {
+            var args = new List<string> { "account-info", provider };
+            if (!string.IsNullOrEmpty(tokenPath))
+            {
+                args.Add("--token");
+                args.Add(tokenPath);
+            }
+            var (exitCode, output, _) = RunCliCommand(args, cancel);
+            string json = ExtractLastJsonObject(output);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (exitCode == 0 && root.TryGetProperty("success", out var okProp) && okProp.ValueKind == JsonValueKind.True)
+            {
+                string id = root.TryGetProperty("account_id", out var idp) ? idp.GetString() ?? "" : "";
+                string label = root.TryGetProperty("account_label", out var lp) ? lp.GetString() ?? "" : "";
+                return new AccountInfoResult(!string.IsNullOrEmpty(id), id, label, null);
+            }
+            string err = root.TryGetProperty("error", out var ep) ? ep.GetString() ?? "Unknown error" : "Failed to get account info";
+            return new AccountInfoResult(false, null, null, err);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return new AccountInfoResult(false, null, null, ex.Message);
+        }
+    }
+
+    private static (bool Ok, string? Error) TestTargetConnection(string provider, string tokenPath, CancellationToken cancel)
+    {
+        try
+        {
+            var args = new List<string> { "list-remote-app-ids", provider, "0", "--token", tokenPath };
+            var (exitCode, output, _) = RunCliCommand(args, cancel);
+            string json = ExtractLastJsonObject(output);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (exitCode == 0 && root.TryGetProperty("success", out var okProp) && okProp.ValueKind == JsonValueKind.True)
+                return (true, null);
+            string err = root.TryGetProperty("error", out var ep) ? ep.GetString() ?? "Connection test failed" : "Connection test failed";
+            return (false, err);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
         }
     }
 
@@ -202,46 +980,34 @@ public partial class MigrationPage : Page
     /// Uses `scan-all` CLI command: shallow ListSubfolders per account.
     /// Only returns app IDs — no file counting (that happens during migration).
     /// </summary>
-    private List<MigrationAppInfo> FetchSourceApps(string provider, CancellationToken cancel)
+    private List<MigrationAppInfo> FetchSourceApps(string provider, string? tokenPath, CancellationToken cancel)
     {
-        string? cliPath = EmbeddedCli.EnsureExtracted();
-        if (string.IsNullOrEmpty(cliPath) || !File.Exists(cliPath))
-            throw new InvalidOperationException("CLI not available");
-
-        using var process = new Process
+        var args = new List<string> { "scan-all", provider };
+        if (!string.IsNullOrEmpty(tokenPath))
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = cliPath,
-                Arguments = $"scan-all {provider}",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-            }
-        };
+            args.Add("--token");
+            args.Add(tokenPath);
+        }
 
-        process.Start();
-        string output = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        cancel.ThrowIfCancellationRequested();
+        var (exitCode, output, _) = RunCliCommand(args, cancel);
+        string json = ExtractLastJsonObject(output);
 
-        if (process.ExitCode != 0)
+        if (exitCode != 0)
         {
             try
             {
-                using var doc = JsonDocument.Parse(output);
+                using var doc = JsonDocument.Parse(json);
                 if (doc.RootElement.TryGetProperty("error", out var ep))
                     throw new InvalidOperationException(ep.GetString() ?? "Unknown error");
             }
             catch (JsonException) { }
-            throw new InvalidOperationException($"CLI exited with code {process.ExitCode}");
+            throw new InvalidOperationException($"CLI exited with code {exitCode}");
         }
 
         var apps = new List<MigrationAppInfo>();
         try
         {
-            using var doc = JsonDocument.Parse(output);
+            using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             if (root.TryGetProperty("apps", out var appsArr) && appsArr.ValueKind == JsonValueKind.Array)
             {
@@ -296,10 +1062,33 @@ public partial class MigrationPage : Page
         catch { /* Store lookup failure is non-fatal */ }
     }
 
-    // ── Pre-flight auth check ───────────────────────────────────────────
+    // ── Paths & Pre-flight auth check ───────────────────────────────────
+
+    private static string GetAppDataDir()
+    {
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "CloudRedirect");
+    }
+
+    private static string GetStagingPath(string provider)
+    {
+        string fileName = provider switch
+        {
+            "gdrive"   => "migration_dst_google_tokens.json",
+            "onedrive" => "migration_dst_onedrive_tokens.json",
+            "r2"       => "migration_dst_r2_credentials.json",
+            "s3"       => "migration_dst_s3_credentials.json",
+            _          => $"migration_dst_{provider}_tokens.json",
+        };
+        return Path.Combine(GetAppDataDir(), fileName);
+    }
 
     private static string? ResolveTokenPath(string provider)
     {
+        if (provider == "folder")
+            return SteamDetector.ReadConfig()?.SyncPath;
+
         var configDir = SteamDetector.GetConfigDir();
         if (string.IsNullOrEmpty(configDir)) return null;
 
@@ -332,14 +1121,7 @@ public partial class MigrationPage : Page
             catch { }
         }
 
-        // 3) Convention-based fallback. Must match the exact default filenames
-        //    written by CloudProviderPage (%AppData%\CloudRedirect\...), NOT a
-        //    made-up "tokens_{provider}.json" scheme — otherwise migration
-        //    can't find credentials until Settings persists an explicit
-        //    token_paths entry for the provider.
-        var appData = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "CloudRedirect");
+        // 3) Convention-based fallback matching CloudProviderPage defaults.
         var fileName = provider switch
         {
             "gdrive"   => "google_tokens.json",
@@ -348,18 +1130,20 @@ public partial class MigrationPage : Page
             "s3"       => "s3_credentials.json",
             _          => $"{provider}_tokens.json",
         };
-        return Path.Combine(appData, fileName);
+        return Path.Combine(GetAppDataDir(), fileName);
     }
 
-    /// <summary>
-    /// Light pre-flight: just verify credential file exists and is non-empty.
-    /// The CLI does the real authentication test — if it fails, it reports a
-    /// clear error in the JSON stream. Avoid DPAPI decryption here since it
-    /// can spuriously fail in the UI process.
-    /// </summary>
-    private static (bool Ok, string Message) CheckProviderAuth(string provider)
+    private static (bool Ok, string Message) CheckProviderAuth(string provider, string? tokenPath, bool isDestination)
     {
-        var tokenPath = ResolveTokenPath(provider);
+        if (provider == "folder")
+        {
+            if (string.IsNullOrWhiteSpace(tokenPath))
+                return (false, "Folder path is empty");
+            if (!isDestination && !Directory.Exists(tokenPath))
+                return (false, $"Source folder not found: {tokenPath}");
+            return (true, "Folder ready");
+        }
+
         if (string.IsNullOrEmpty(tokenPath))
             return (false, "Cannot determine credential path");
 
@@ -384,32 +1168,54 @@ public partial class MigrationPage : Page
 
     private async void StartButton_Click(object sender, RoutedEventArgs e)
     {
-        string src = (string)((ComboBoxItem)SourceCombo.SelectedItem).Tag;
-        string dst = (string)((ComboBoxItem)DestCombo.SelectedItem).Tag;
+        string? src = SelectedSourceKey;
+        string? dst = SelectedDestKey;
+        if (string.IsNullOrEmpty(src) || string.IsNullOrEmpty(dst)) return;
 
-        // Pre-flight auth check.
+        bool isSameProvider = src == dst;
+        string? srcTokenPath = src == "folder"
+            ? SourceFolderBox.Text?.Trim()
+            : ResolveTokenPath(src);
+        string? dstTokenPath = dst == "folder"
+            ? DestFolderBox.Text?.Trim()
+            : (isSameProvider ? GetStagingPath(dst) : ResolveTokenPath(dst));
+
+        await StartMigrationInternalAsync(src, dst, srcTokenPath, dstTokenPath, isSameProvider,
+            _srcAccountLabel, _dstAccountLabel);
+    }
+
+    private async Task StartMigrationInternalAsync(
+        string src, string dst,
+        string? srcTokenPath, string? dstTokenPath,
+        bool isSameProvider,
+        string? srcLabel, string? dstLabel)
+    {
         StartButton.IsEnabled = false;
         SetValidation(S.Get("Migration_CheckingCredentials"), isError: false);
 
-        var (srcOk, srcMsg) = await Task.Run(() => CheckProviderAuth(src));
+        var (srcOk, srcMsg) = await Task.Run(() => CheckProviderAuth(src, srcTokenPath, isDestination: false));
         if (!srcOk)
         {
             SetValidation($"Source ({GetProviderLabel(src)}): {srcMsg}", isError: true);
-            StartButton.IsEnabled = true;
+            UpdateStartButtonState();
             return;
         }
 
-        var (dstOk, dstMsg) = await Task.Run(() => CheckProviderAuth(dst));
+        var (dstOk, dstMsg) = await Task.Run(() => CheckProviderAuth(dst, dstTokenPath, isDestination: true));
         if (!dstOk)
         {
             SetValidation($"Destination ({GetProviderLabel(dst)}): {dstMsg}", isError: true);
-            StartButton.IsEnabled = true;
+            UpdateStartButtonState();
             return;
         }
 
-        // Proceed.
         _lastSrc = src;
         _lastDst = dst;
+        _lastSrcTokenPath = srcTokenPath;
+        _lastDstTokenPath = dstTokenPath;
+        _lastWasSameProvider = isSameProvider;
+        _lastSrcLabel = srcLabel;
+        _lastDstLabel = dstLabel;
 
         ConfigPanel.Visibility = Visibility.Collapsed;
         ProgressPanel.Visibility = Visibility.Visible;
@@ -420,14 +1226,14 @@ public partial class MigrationPage : Page
         ProgressStatus.Text = S.Get("Migration_Starting");
         ProgressDetail.Text = "";
         ProgressSpeed.Text = "";
-        ProgressTitle.Text = $"{GetProviderLabel(src)} → {GetProviderLabel(dst)}";
+        ProgressTitle.Text = FormatMigrationTitle(src, dst, isSameProvider, srcLabel, dstLabel);
         CancelButton.IsEnabled = true;
 
         _cts = new CancellationTokenSource();
 
         try
         {
-            var result = await RunMigrationAsync(src, dst, _cts.Token);
+            var result = await RunMigrationAsync(src, dst, srcTokenPath, dstTokenPath, _cts.Token);
             _lastResult = result;
             ShowResult(result);
         }
@@ -443,10 +1249,20 @@ public partial class MigrationPage : Page
         }
     }
 
+    private static string FormatMigrationTitle(
+        string src, string dst, bool isSameProvider, string? srcLabel, string? dstLabel)
+    {
+        string sName = GetProviderLabel(src);
+        string dName = GetProviderLabel(dst);
+        if (isSameProvider && !string.IsNullOrEmpty(srcLabel) && !string.IsNullOrEmpty(dstLabel))
+            return $"{sName} ({srcLabel}) → {dName} ({dstLabel})";
+        return $"{sName} → {dName}";
+    }
+
     // ── CLI process ─────────────────────────────────────────────────────
 
     private async Task<MigrationResult> RunMigrationAsync(
-        string src, string dst, CancellationToken cancel)
+        string src, string dst, string? srcTokenPath, string? dstTokenPath, CancellationToken cancel)
     {
         string? cliPath = EmbeddedCli.EnsureExtracted();
         if (string.IsNullOrEmpty(cliPath) || !File.Exists(cliPath))
@@ -458,12 +1274,24 @@ public partial class MigrationPage : Page
         var psi = new ProcessStartInfo
         {
             FileName = cliPath,
-            Arguments = $"migrate {src} {dst}",
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
         };
+        psi.ArgumentList.Add("migrate");
+        psi.ArgumentList.Add(src);
+        psi.ArgumentList.Add(dst);
+        if (!string.IsNullOrEmpty(srcTokenPath))
+        {
+            psi.ArgumentList.Add("--src-token");
+            psi.ArgumentList.Add(srcTokenPath);
+        }
+        if (!string.IsNullOrEmpty(dstTokenPath))
+        {
+            psi.ArgumentList.Add("--dst-token");
+            psi.ArgumentList.Add(dstTokenPath);
+        }
 
         using var process = new Process { StartInfo = psi };
         _cliProcess = process;
@@ -474,12 +1302,8 @@ public partial class MigrationPage : Page
 
             // Drain stderr concurrently so a full pipe buffer can never block
             // the child process (a classic deadlock when only stdout is read).
-            // Must be accessed AFTER Start() or the stream isn't redirected yet.
             var stderrTask = process.StandardError.ReadToEndAsync();
 
-            // Parse stdout entirely on this background thread. UI updates are
-            // marshalled asynchronously and throttled (see FlushProgress) so a
-            // high-frequency progress stream can never flood the dispatcher.
             string? line;
             var reader = process.StandardOutput;
             while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
@@ -492,10 +1316,6 @@ public partial class MigrationPage : Page
             await process.WaitForExitAsync(cancel).ConfigureAwait(false);
             result.ExitCode = process.ExitCode;
 
-            // A nonzero exit with a "complete" line means partial success (some
-            // files failed) — that is NOT a hard error; ShowResult renders the
-            // "complete with errors / retry" branch from result.Failed. Only
-            // treat a nonzero exit as fatal when the run never completed.
             if (result.ExitCode != 0 && !result.Completed && string.IsNullOrEmpty(result.Error))
             {
                 var err = await stderrTask.ConfigureAwait(false);
@@ -508,17 +1328,12 @@ public partial class MigrationPage : Page
             _cliProcess = null;
         }
 
-        // Push the final state once, synchronously, so the result panel is
-        // accurate regardless of how many intermediate frames were dropped.
         await Dispatcher.InvokeAsync(() => FlushProgress(result, sw, force: true));
 
         result.ElapsedSeconds = sw.Elapsed.TotalSeconds;
         return result;
     }
 
-    // Mutates result state on the background thread and requests a throttled
-    // UI refresh. No synchronous Dispatcher.Invoke — the reader thread never
-    // blocks on the UI thread.
     private void ProcessProgressLine(string line, MigrationResult result, Stopwatch sw)
     {
         try
@@ -582,8 +1397,6 @@ public partial class MigrationPage : Page
 
                 case "status":
                 {
-                    // Pre-enumeration progress: connecting, discovering accounts,
-                    // scanning. Bar stays indeterminate until the "start" total.
                     result.StatusMessage = root.TryGetProperty("message", out var smp)
                         ? smp.GetString() ?? "" : "";
                     int sDone = root.TryGetProperty("done", out var sdop) ? sdop.GetInt32() : -1;
@@ -600,8 +1413,6 @@ public partial class MigrationPage : Page
         catch (JsonException) { }
     }
 
-    // Coalesces UI refreshes to at most ~15/sec via BeginInvoke. Called from
-    // the background reader thread; returns immediately without blocking.
     private long _lastUiTicks;
     private volatile bool _uiRefreshQueued;
     private const long UiRefreshIntervalTicks = TimeSpan.TicksPerSecond / 15;
@@ -624,13 +1435,8 @@ public partial class MigrationPage : Page
         });
     }
 
-    // Runs on the UI thread. Reads the (racily-updated) result snapshot and
-    // paints it; exact values are fine since a final forced flush follows.
     private void FlushProgress(MigrationResult result, Stopwatch sw, bool force)
     {
-        // Pre-enumeration phase: no file total yet. Show the CLI's status
-        // message (connecting / discovering accounts / scanning) and keep the
-        // bar indeterminate so the user knows work is happening.
         if (result.Total <= 0)
         {
             ProgressBar.IsIndeterminate = true;
@@ -638,7 +1444,6 @@ public partial class MigrationPage : Page
             {
                 ProgressStatus.Text = result.StatusMessage;
 
-                // Detail line: "account X of Y" and running found-file count.
                 var parts = new List<string>();
                 if (result.StatusTotal > 0)
                     parts.Add($"Account {Math.Max(result.StatusDone, 0)} / {result.StatusTotal}");
@@ -649,7 +1454,6 @@ public partial class MigrationPage : Page
             return;
         }
 
-        // Transfer phase: real per-file progress.
         ProgressBar.IsIndeterminate = false;
         ProgressBar.Maximum = result.Total;
         ProgressBar.Value = Math.Min(result.Done, result.Total);
@@ -701,6 +1505,8 @@ public partial class MigrationPage : Page
             ResultPanel.Visibility = Visibility.Visible;
             RetryButton.Visibility = Visibility.Collapsed;
             SwitchProviderButton.Visibility = Visibility.Collapsed;
+            SwitchProviderButton.IsEnabled = true;
+            SwitchProviderButton.Content = S.Get("Migration_SwitchProvider");
 
             if (result.Cancelled)
             {
@@ -722,10 +1528,18 @@ public partial class MigrationPage : Page
                                      $"Total transferred: {FormatBytes(result.TotalBytes)}\n" +
                                      $"Last error: {result.LastError}";
                 RetryButton.Visibility = Visibility.Visible;
-                // Some data made it across — switch the active provider so the
-                // user reads from the destination, then keep Retry for the rest.
-                if (result.Migrated > 0 || result.Skipped > 0)
+
+                if (_lastWasSameProvider)
+                {
+                    // Keep active source credentials intact so Retry can re-read from source.
+                    AppendResultLine(S.Get("Migration_PartialKeepSource"));
+                    if (result.Migrated > 0 || result.Skipped > 0)
+                        SwitchProviderButton.Visibility = Visibility.Visible;
+                }
+                else if (result.Migrated > 0 || result.Skipped > 0)
+                {
                     AutoSwitchToDestination(result);
+                }
             }
             else
             {
@@ -733,20 +1547,18 @@ public partial class MigrationPage : Page
                 ResultTitle.Text = S.Get("Migration_Complete");
                 ResultSummary.Text = $"Migrated: {result.Migrated}  |  Skipped (already existed): {result.Skipped}\n" +
                                      $"Total transferred: {FormatBytes(result.TotalBytes)}";
-                AutoSwitchToDestination(result);
+                if (result.Migrated > 0 || result.Skipped > 0)
+                    AutoSwitchToDestination(result);
             }
         });
     }
 
-    // On a successful (or partial) migration, make the destination the active
-    // provider automatically and reflect it in the UI. Falls back to exposing
-    // the manual "switch" button if the automatic config write fails.
     private void AutoSwitchToDestination(MigrationResult result)
     {
         if (_lastDst == null) return;
 
-        // Already active (e.g. re-run) — nothing to change, just confirm.
-        if (_activeProvider == _lastDst)
+        // Cross-provider re-run onto an already-active non-folder provider: confirm only.
+        if (!_lastWasSameProvider && _lastDst != "folder" && _activeProvider == _lastDst)
         {
             AppendResultLine(S.Format("Migration_NowUsing", GetProviderLabel(_lastDst)));
             SwitchProviderButton.Visibility = Visibility.Collapsed;
@@ -754,16 +1566,19 @@ public partial class MigrationPage : Page
             return;
         }
 
-        var (ok, _) = TrySwitchActiveProvider(_lastDst);
+        var (ok, _) = TryPromoteAndSwitchDestination(_lastDst, _lastDstTokenPath, _lastWasSameProvider);
         if (ok)
         {
-            AppendResultLine(S.Format("Migration_SwitchedToActive", GetProviderLabel(_lastDst)));
+            string label = !string.IsNullOrEmpty(_lastDstLabel) && _lastWasSameProvider
+                ? $"{GetProviderLabel(_lastDst)} ({_lastDstLabel})"
+                : GetProviderLabel(_lastDst);
+            AppendResultLine(S.Format("Migration_SwitchedToActive", label));
+            AppendResultLine(S.Get("Migration_RestartSteamHint"));
             SwitchProviderButton.Visibility = Visibility.Collapsed;
             RefreshActiveProviderBanner();
         }
         else
         {
-            // Let the user retry the switch manually.
             SwitchProviderButton.Visibility = Visibility.Visible;
         }
     }
@@ -777,13 +1592,8 @@ public partial class MigrationPage : Page
 
     private enum ResultKind { Success, Warning, Error }
 
-    // Restrained, app-consistent styling: a soft low-alpha tinted banner with a
-    // muted border and a circular status-icon badge — mirrors the Dashboard's
-    // update banner rather than a saturated full-colour box. Title text stays
-    // the normal primary colour; only the badge carries the accent.
     private void SetResultStyle(ResultKind kind)
     {
-        // Base accent per state (matches the Dashboard success green tone).
         (byte r, byte g, byte b, Wpf.Ui.Controls.SymbolRegular icon) = kind switch
         {
             ResultKind.Success => ((byte)0x47, (byte)0x9F, (byte)0x42, Wpf.Ui.Controls.SymbolRegular.CheckmarkCircle24),
@@ -792,12 +1602,8 @@ public partial class MigrationPage : Page
         };
 
         var accent = Color.FromRgb(r, g, b);
-
-        // Soft tinted background + muted border (low alpha, like #332F7A2F).
         ResultBorder.Background = new SolidColorBrush(Color.FromArgb(0x28, r, g, b));
         ResultBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x80, r, g, b));
-
-        // Circular icon badge with a slightly stronger tint.
         ResultIconBadge.Background = new SolidColorBrush(Color.FromArgb(0x40, r, g, b));
         ResultIcon.Symbol = icon;
         ResultIcon.Foreground = new SolidColorBrush(accent);
@@ -811,41 +1617,50 @@ public partial class MigrationPage : Page
         ConfigPanel.Visibility = Visibility.Visible;
         ProgressPanel.Visibility = Visibility.Collapsed;
         ResultPanel.Visibility = Visibility.Collapsed;
+        ValidateAndScan();
     }
 
     private void CancelButton_Click(object sender, RoutedEventArgs e)
     {
         _cts?.Cancel();
-        // Kill the whole tree so in-flight provider API calls die promptly
-        // rather than the reader loop waiting on the next line of output.
         try { _cliProcess?.Kill(entireProcessTree: true); } catch { }
         CancelButton.IsEnabled = false;
         ProgressStatus.Text = S.Get("Migration_Cancelling");
     }
 
-    private void RetryButton_Click(object sender, RoutedEventArgs e)
+    private async void RetryButton_Click(object sender, RoutedEventArgs e)
     {
         if (_lastSrc == null || _lastDst == null) return;
-
-        for (int i = 0; i < Providers.Length; i++)
-        {
-            if (Providers[i].Key == _lastSrc) SourceCombo.SelectedIndex = i;
-            if (Providers[i].Key == _lastDst) DestCombo.SelectedIndex = i;
-        }
-
         ResultPanel.Visibility = Visibility.Collapsed;
         ConfigPanel.Visibility = Visibility.Visible;
-        StartButton_Click(this, new RoutedEventArgs());
+        await StartMigrationInternalAsync(
+            _lastSrc, _lastDst, _lastSrcTokenPath, _lastDstTokenPath,
+            _lastWasSameProvider, _lastSrcLabel, _lastDstLabel);
     }
 
     private async void SwitchProviderButton_Click(object sender, RoutedEventArgs e)
     {
         if (_lastDst == null) return;
-        var (ok, err) = TrySwitchActiveProvider(_lastDst);
+
+        if (_lastWasSameProvider && (_lastResult?.Failed ?? 0) > 0)
+        {
+            bool confirmed = await Dialog.ConfirmAsync(
+                S.Get("Migration_SwitchProvider"),
+                S.Get("Migration_SwitchAnywayConfirm"));
+            if (!confirmed) return;
+        }
+
+        var (ok, err) = TryPromoteAndSwitchDestination(_lastDst, _lastDstTokenPath, _lastWasSameProvider);
         if (ok)
         {
             SwitchProviderButton.IsEnabled = false;
-            SwitchProviderButton.Content = S.Format("Migration_SwitchedTo", GetProviderLabel(_lastDst));
+            RetryButton.Visibility = Visibility.Collapsed;
+            string label = !string.IsNullOrEmpty(_lastDstLabel) && _lastWasSameProvider
+                ? $"{GetProviderLabel(_lastDst)} ({_lastDstLabel})"
+                : GetProviderLabel(_lastDst);
+            SwitchProviderButton.Content = S.Format("Migration_SwitchedTo", label);
+            AppendResultLine(S.Get("Migration_RestartSteamHint"));
+            RefreshActiveProviderBanner();
         }
         else
         {
@@ -853,24 +1668,92 @@ public partial class MigrationPage : Page
         }
     }
 
-    // Writes the active provider + its token path into config.json so the app
-    // now reads/writes cloud saves through <provider>. Returns (success, error).
-    private (bool ok, string? error) TrySwitchActiveProvider(string provider)
+    // Promotes staged credentials (when same-provider cloud) and writes the active
+    // provider + path into config.json.
+    private (bool ok, string? error) TryPromoteAndSwitchDestination(
+        string provider, string? dstTokenPath, bool isSameProvider)
     {
-        var tokenPath = ResolveTokenPath(provider);
-        if (string.IsNullOrEmpty(tokenPath))
-            return (false, $"Could not resolve token path for {GetProviderLabel(provider)}");
-
         try
         {
             var configPath = SteamDetector.GetConfigFilePath();
+
+            if (provider == "folder")
+            {
+                if (string.IsNullOrWhiteSpace(dstTokenPath))
+                    return (false, "Destination folder path is empty");
+
+                ConfigHelper.SaveConfig(configPath,
+                    new[] { "provider", "token_path", "sync_path" },
+                    writer =>
+                    {
+                        writer.WriteString("provider", "folder");
+                        writer.WriteString("sync_path", dstTokenPath);
+                    });
+                _activeProvider = "folder";
+                return (true, null);
+            }
+
+            var activeTokenPath = ResolveTokenPath(provider);
+            if (string.IsNullOrEmpty(activeTokenPath))
+                return (false, $"Could not resolve token path for {GetProviderLabel(provider)}");
+
+            if (isSameProvider)
+            {
+                if (string.IsNullOrEmpty(dstTokenPath) || !File.Exists(dstTokenPath))
+                    return (false, "Staged destination credentials not found");
+
+                // Backup previous active credentials before replacing.
+                if (File.Exists(activeTokenPath))
+                {
+                    var prevBytes = File.ReadAllBytes(activeTokenPath);
+                    FileUtils.AtomicWriteAllBytes(activeTokenPath + ".prev", prevBytes);
+                }
+
+                // Atomically promote staged credentials into the active slot.
+                var newBytes = File.ReadAllBytes(dstTokenPath);
+                FileUtils.AtomicWriteAllBytes(activeTokenPath, newBytes);
+            }
+
+            // Preserve and update per-provider token_paths registry.
+            var tokenPaths = new Dictionary<string, string>();
+            if (File.Exists(configPath))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(configPath));
+                    if (doc.RootElement.TryGetProperty("token_paths", out var tps) &&
+                        tps.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in tps.EnumerateObject())
+                        {
+                            if (prop.Value.ValueKind == JsonValueKind.String)
+                                tokenPaths[prop.Name] = prop.Value.GetString() ?? "";
+                        }
+                    }
+                }
+                catch { }
+            }
+            tokenPaths[provider] = activeTokenPath;
+
             ConfigHelper.SaveConfig(configPath,
-                new[] { "provider", "token_path", "sync_path" },
+                new[] { "provider", "token_path", "sync_path", "token_paths" },
                 writer =>
                 {
                     writer.WriteString("provider", provider);
-                    writer.WriteString("token_path", tokenPath);
+                    writer.WriteString("token_path", activeTokenPath);
+                    writer.WritePropertyName("token_paths");
+                    writer.WriteStartObject();
+                    foreach (var (key, value) in tokenPaths)
+                        writer.WriteString(key, value);
+                    writer.WriteEndObject();
                 });
+
+            if (isSameProvider && !string.IsNullOrEmpty(dstTokenPath) &&
+                !string.Equals(dstTokenPath, activeTokenPath, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(dstTokenPath); } catch { }
+            }
+
             _activeProvider = provider;
             return (true, null);
         }
@@ -888,6 +1771,8 @@ public partial class MigrationPage : Page
         "onedrive" => "OneDrive",
         "r2" => "Cloudflare R2",
         "s3" => "S3 Compatible",
+        "folder" => "Folder / Local",
+        "local" => "Folder / Local",
         _ => key
     };
 

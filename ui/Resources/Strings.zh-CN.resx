@@ -1996,6 +1996,57 @@
   <data name="Migration_ScanningSource" xml:space="preserve">
     <value>正在扫描来源提供商...</value>
   </data>
+  <data name="Migration_TargetAccountTitle" xml:space="preserve">
+    <value>目标账户</value>
+  </data>
+  <data name="Migration_SignInTarget" xml:space="preserve">
+    <value>登录目标账户</value>
+  </data>
+  <data name="Migration_ChangeAccount" xml:space="preserve">
+    <value>切换账户</value>
+  </data>
+  <data name="Migration_SaveVerifyTarget" xml:space="preserve">
+    <value>保存并验证目标</value>
+  </data>
+  <data name="Migration_SameAccount" xml:space="preserve">
+    <value>目标账户与来源账户相同，请选择其他账户。</value>
+  </data>
+  <data name="Migration_SameFolder" xml:space="preserve">
+    <value>来源文件夹和目标文件夹不能相同。</value>
+  </data>
+  <data name="Migration_NeedTargetAccount" xml:space="preserve">
+    <value>请先登录或配置目标账户，再在同一提供商内迁移。</value>
+  </data>
+  <data name="Migration_NeedSourceFolder" xml:space="preserve">
+    <value>请选择要扫描的来源文件夹。</value>
+  </data>
+  <data name="Migration_NeedDestFolder" xml:space="preserve">
+    <value>请选择目标文件夹。</value>
+  </data>
+  <data name="Migration_SourceFolder" xml:space="preserve">
+    <value>来源文件夹</value>
+  </data>
+  <data name="Migration_DestFolder" xml:space="preserve">
+    <value>目标文件夹</value>
+  </data>
+  <data name="Migration_TargetReady" xml:space="preserve">
+    <value>目标已就绪：{0}</value>
+  </data>
+  <data name="Migration_VerifyingTarget" xml:space="preserve">
+    <value>正在验证目标...</value>
+  </data>
+  <data name="Migration_WaitingForBrowser" xml:space="preserve">
+    <value>正在等待浏览器中完成登录...</value>
+  </data>
+  <data name="Migration_SwitchAnywayConfirm" xml:space="preserve">
+    <value>部分文件迁移失败。仍要将活动账户切换到目标吗？切换后将无法从原账户自动重试。</value>
+  </data>
+  <data name="Migration_RestartSteamHint" xml:space="preserve">
+    <value>如果 Steam 正在运行，请重启 Steam 以使用新账户。</value>
+  </data>
+  <data name="Migration_PartialKeepSource" xml:space="preserve">
+    <value>活动账户保持不变，以便重试失败的文件。</value>
+  </data>
 
   <data name="Nav_SyncHistory" xml:space="preserve">
     <value>同步历史</value>

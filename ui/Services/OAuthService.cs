@@ -102,7 +102,8 @@ public sealed class OAuthService : IDisposable
         string provider,
         string tokenPath,
         Action<string> log,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default,
+        bool selectAccount = false)
     {
         // Track current provider for state validation
         _currentProvider = provider;
@@ -191,8 +192,8 @@ public sealed class OAuthService : IDisposable
         // Build the authorization URL
         string authUrl = provider switch
         {
-            "gdrive" => BuildGDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge),
-            "onedrive" => BuildOneDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge),
+            "gdrive" => BuildGDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge, selectAccount),
+            "onedrive" => BuildOneDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge, selectAccount),
             _ => throw new ArgumentException($"Unknown provider: {provider}")
         };
 
@@ -325,28 +326,30 @@ public sealed class OAuthService : IDisposable
 
     // --- private helpers ---
 
-    private static string BuildGDriveAuthUrl(string redirectUri, string state, string codeChallenge)
+    private static string BuildGDriveAuthUrl(string redirectUri, string state, string codeChallenge, bool selectAccount)
     {
+        string prompt = selectAccount ? "select_account consent" : "consent";
         return $"{GDriveAuthUrl}" +
                $"?client_id={Uri.EscapeDataString(GDriveClientId)}" +
                $"&redirect_uri={Uri.EscapeDataString(redirectUri)}" +
                $"&response_type=code" +
                $"&scope={Uri.EscapeDataString(GDriveScope)}" +
                $"&access_type=offline" +
-               $"&prompt=consent" +
+               $"&prompt={Uri.EscapeDataString(prompt)}" +
                $"&state={Uri.EscapeDataString(state)}" +
                $"&code_challenge={Uri.EscapeDataString(codeChallenge)}" +
                $"&code_challenge_method=S256";
     }
 
-    private static string BuildOneDriveAuthUrl(string redirectUri, string state, string codeChallenge)
+    private static string BuildOneDriveAuthUrl(string redirectUri, string state, string codeChallenge, bool selectAccount)
     {
+        string prompt = selectAccount ? "select_account" : "consent";
         return $"{OneDriveAuthUrl}" +
                $"?client_id={Uri.EscapeDataString(OneDriveClientId)}" +
                $"&redirect_uri={Uri.EscapeDataString(redirectUri)}" +
                $"&response_type=code" +
                $"&scope={Uri.EscapeDataString(OneDriveScope)}" +
-               $"&prompt=consent" +
+               $"&prompt={Uri.EscapeDataString(prompt)}" +
                $"&state={Uri.EscapeDataString(state)}" +
                $"&code_challenge={Uri.EscapeDataString(codeChallenge)}" +
                $"&code_challenge_method=S256";

@@ -142,6 +142,14 @@ OAuthService::~OAuthService()
     cancel();
 }
 
+bool OAuthService::storeTokenForPath(const QString &tokenPath, const QString &json)
+{
+    QString provider, account;
+    if (!parseTokenPath(tokenPath, provider, account))
+        return false;
+    return storeTokenInSecretService(provider, account, json);
+}
+
 QString OAuthService::generateRandomString(int length)
 {
     const char charset[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -159,7 +167,7 @@ QString OAuthService::computeCodeChallenge(const QString &verifier)
     return hash.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
 }
 
-void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
+void OAuthService::startAuth(const QString &provider, const QString &tokenPath, bool selectAccount)
 {
     cancel(); // clean up any previous attempt
 
@@ -219,7 +227,7 @@ void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
         params.addQueryItem("response_type", "code");
         params.addQueryItem("scope", GDRIVE_SCOPE);
         params.addQueryItem("access_type", "offline");
-        params.addQueryItem("prompt", "consent");
+        params.addQueryItem("prompt", selectAccount ? "select_account consent" : "consent");
         params.addQueryItem("state", m_state);
         params.addQueryItem("code_challenge", codeChallenge);
         params.addQueryItem("code_challenge_method", "S256");
@@ -229,7 +237,7 @@ void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
         params.addQueryItem("redirect_uri", m_redirectUri);
         params.addQueryItem("response_type", "code");
         params.addQueryItem("scope", ONEDRIVE_SCOPE);
-        params.addQueryItem("prompt", "consent");
+        params.addQueryItem("prompt", selectAccount ? "select_account" : "consent");
         params.addQueryItem("state", m_state);
         params.addQueryItem("code_challenge", codeChallenge);
         params.addQueryItem("code_challenge_method", "S256");

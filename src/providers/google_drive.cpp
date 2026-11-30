@@ -1452,3 +1452,37 @@ bool GoogleDriveProvider::ListChecked(const std::string& prefix, std::vector<Fil
     if (outComplete) *outComplete = recursiveComplete;
     return true;
 }
+
+bool GoogleDriveProvider::GetAccountIdentity(AccountIdentity& out) {
+    out = {};
+    if (!IsAuthenticated()) return false;
+
+    auto r = ApiGet("/drive/v3/about?fields=" + UrlEncode("user(emailAddress,displayName,permissionId)"));
+    if (r.status != 200) {
+        LOG("[GDriveProvider] GetAccountIdentity failed: HTTP %d", r.status);
+        return false;
+    }
+
+    auto j = Json::Parse(r.body);
+    if (j.type != Json::Type::Object || !j.has("user")) return false;
+    const auto& user = j["user"];
+    std::string permId = user["permissionId"].str();
+    std::string email = user["emailAddress"].str();
+    std::string displayName = user["displayName"].str();
+
+    std::string emailLower = email;
+    for (char& c : emailLower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+
+    if (!permId.empty()) {
+        out.id = "gdrive:" + permId;
+    } else if (!emailLower.empty()) {
+        out.id = "gdrive:" + emailLower;
+    } else {
+        return false;
+    }
+
+    if (!email.empty()) out.label = email;
+    else if (!displayName.empty()) out.label = displayName;
+    else out.label = permId;
+    return true;
+}

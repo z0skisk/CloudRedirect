@@ -215,3 +215,37 @@ bool LocalDiskProvider::ListChecked(const std::string& prefix, std::vector<FileI
     if (ok && outComplete) *outComplete = !sawSkippedEntries;
     return ok;
 }
+
+bool LocalDiskProvider::GetAccountIdentity(AccountIdentity& out) {
+    out = {};
+    if (m_root.empty()) return false;
+
+    std::error_code ec;
+    auto canon = std::filesystem::weakly_canonical(FileUtil::Utf8ToPath(m_root), ec);
+    std::string norm = ec ? m_root : FileUtil::PathToUtf8(canon);
+    if (norm.rfind("\\\\?\\", 0) == 0) norm.erase(0, 4);
+    FileUtil::NormalizeSlashesInPlace(norm);
+    while (norm.size() > 1 && norm.back() == '/') {
+#ifdef _WIN32
+        if (norm.size() == 3 && norm[1] == ':') break; // keep "C:/"
+#endif
+        norm.pop_back();
+    }
+
+    std::string canonId = norm;
+#ifdef _WIN32
+    for (char& c : canonId) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+#endif
+
+    std::string display = m_root;
+    while (display.size() > 1 && (display.back() == '/' || display.back() == '\\')) {
+#ifdef _WIN32
+        if (display.size() == 3 && display[1] == ':') break;
+#endif
+        display.pop_back();
+    }
+
+    out.id = "folder:" + canonId;
+    out.label = display;
+    return true;
+}

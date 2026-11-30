@@ -13,8 +13,13 @@ public:
     explicit OAuthService(QObject *parent = nullptr);
     ~OAuthService();
 
-    Q_INVOKABLE void startAuth(const QString &provider, const QString &tokenPath);
+    Q_INVOKABLE void startAuth(const QString &provider, const QString &tokenPath,
+                               bool selectAccount = false);
     Q_INVOKABLE void cancel();
+
+    // Sync a token JSON into the desktop Secret Service (if available) under
+    // the key derived from tokenPath, matching LinuxTokenStore::Read.
+    static bool storeTokenForPath(const QString &tokenPath, const QString &json);
 
 signals:
     void authSucceeded(const QString &provider);

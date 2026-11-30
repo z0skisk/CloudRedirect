@@ -146,6 +146,37 @@ bool S3Provider::IsAuthenticated() const {
     return m_ready;
 }
 
+bool S3Provider::GetAccountIdentity(AccountIdentity& out) {
+    out = {};
+    if (!m_ready || m_host.empty() || m_bucket.empty()) return false;
+
+    std::string lowerHost = m_host;
+    for (char& c : lowerHost) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+
+    // Normalize host:port so explicit default ports match implicit ones.
+    std::string hostPort = lowerHost;
+    bool hasPort = false;
+    if (!lowerHost.empty() && lowerHost.front() == '[') {
+        size_t closeBracket = lowerHost.find(']');
+        hasPort = (closeBracket != std::string::npos &&
+                   closeBracket + 1 < lowerHost.size() &&
+                   lowerHost[closeBracket + 1] == ':');
+    } else {
+        hasPort = (lowerHost.find(':') != std::string::npos);
+    }
+    if (!hasPort) {
+        hostPort += (m_scheme == "http") ? ":80" : ":443";
+    }
+
+    std::string normPrefix = m_keyPrefix;
+    while (!normPrefix.empty() && normPrefix.front() == '/') normPrefix.erase(normPrefix.begin());
+    while (!normPrefix.empty() && normPrefix.back() == '/') normPrefix.pop_back();
+
+    out.id = "s3:" + hostPort + "/" + m_bucket + "/" + normPrefix;
+    out.label = m_bucket + (normPrefix.empty() ? "" : "/" + normPrefix) + " @ " + lowerHost;
+    return true;
+}
+
 std::string S3Provider::ToObjectKey(const std::string& relPath) const {
     return m_keyPrefix + relPath;
 }

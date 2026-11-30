@@ -1,27 +1,51 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
 Page {
     id: page
     title: "Migration"
 
-    // Provider options for the source/dest combos (cloud providers only).
     property var providers: [
         { value: "gdrive",   name: "Google Drive" },
         { value: "onedrive", name: "OneDrive" },
         { value: "r2",       name: "Cloudflare R2" },
-        { value: "s3",       name: "S3 Compatible" }
+        { value: "s3",       name: "S3 Compatible" },
+        { value: "folder",   name: "Folder / Local" }
     ]
 
     // UI phase: "config" | "progress" | "result"
     property string phase: "config"
 
-    // Scan state.
+    // Scan & identity state.
     property bool scanning: false
     property var sourceApps: []          // [{ appId, accountId }]
     property string validationText: ""
     property bool validationError: false
+
+    property string srcAccountId: ""
+    property string srcAccountLabel: ""
+    property string dstAccountId: ""
+    property string dstAccountLabel: ""
+    property bool dstTargetVerified: false
+    property bool targetAuthRunning: false
+    property bool targetVerifying: false
+    property string targetStatusText: ""
+    property bool targetStatusError: false
+    property string targetAuthUrl: ""
+
+    property bool r2TargetHasSecret: false
+    property bool s3TargetHasSecret: false
+
+    // Captured parameters of the active/last migration run (for Retry / manual Switch).
+    property string lastSrc: ""
+    property string lastDst: ""
+    property string lastSrcTokenPath: ""
+    property string lastDstTokenPath: ""
+    property string lastSrcLabel: ""
+    property string lastDstLabel: ""
+    property bool lastIsSameProvider: false
 
     // Progress state.
     property bool indeterminate: true
@@ -30,13 +54,11 @@ Page {
     property string progStatus: ""
     property string progDetail: ""
     property bool cancelling: false
-    property double startMs: 0
 
     // Result state.
     property var lastResult: null
 
     function providerLabel(key) {
-        // Labels come from the backend so they stay consistent across pages.
         if (backend) return backend.providerLabel(key)
         return key
     }
@@ -49,10 +71,26 @@ Page {
         return (destCombo.currentIndex >= 0 && destCombo.currentIndex < providers.length)
             ? providers[destCombo.currentIndex].value : ""
     }
+    function isSameProvider() {
+        var s = srcKey(), d = dstKey()
+        return s !== "" && s === d
+    }
 
     function setValidation(text, isError) {
         validationText = text
         validationError = isError
+    }
+
+    function setTargetStatus(text, isError) {
+        targetStatusText = text
+        targetStatusError = isError
+    }
+
+    function normalizePath(p) {
+        var s = (p || "").trim()
+        while (s.length > 1 && s.endsWith("/"))
+            s = s.substring(0, s.length - 1)
+        return s
     }
 
     function formatBytes(b) {
@@ -62,7 +100,87 @@ Page {
         return (b / (1024.0 * 1024 * 1024)).toFixed(2) + " GB"
     }
 
-    // Debounce scans; coalesce a burst of combo changes into one scan.
+    function hasSameAccountConflict() {
+        return srcAccountId !== "" && dstAccountId !== "" && srcAccountId === dstAccountId
+    }
+
+    function canStartMigration() {
+        var src = srcKey(), dst = dstKey()
+        if (!src || !dst) return false
+        if (scanning || sourceApps.length === 0) return false
+        if (targetAuthRunning || targetVerifying) return false
+        if (hasSameAccountConflict()) return false
+
+        if (dst === "folder") return dstTargetVerified
+        if (src === dst) return dstTargetVerified && dstAccountId !== ""
+        return true
+    }
+
+    function loadTargetR2Form() {
+        if (!backend) return
+        var c = backend.getMigrationTargetR2()
+        destR2AccountIdField.text = c.account_id || ""
+        destR2AccessKeyField.text = c.access_key_id || ""
+        destR2BucketField.text = c.bucket || ""
+        destR2KeyPrefixField.text = c.key_prefix || ""
+        destR2EndpointField.text = c.endpoint || ""
+        destR2SecretField.text = ""
+        r2TargetHasSecret = c.has_secret === true
+    }
+
+    function loadTargetS3Form() {
+        if (!backend) return
+        var c = backend.getMigrationTargetS3()
+        destS3EndpointField.text = c.endpoint || ""
+        destS3AccessKeyField.text = c.access_key_id || ""
+        destS3BucketField.text = c.bucket || ""
+        destS3RegionField.text = c.region || ""
+        destS3KeyPrefixField.text = c.key_prefix || ""
+        destS3SignPayloadCheck.checked = c.sign_payload === true
+        destS3InsecureHttpCheck.checked = c.allow_insecure_http === true
+        destS3InsecureTlsCheck.checked = c.allow_insecure_tls === true
+        destS3CaCertField.text = c.ca_cert_path || ""
+        destS3SecretField.text = ""
+        s3TargetHasSecret = c.has_secret === true
+    }
+
+    function updateFolderDestState() {
+        var dstPath = normalizePath(destFolderField.text)
+        if (!dstPath) {
+            dstAccountId = ""
+            dstAccountLabel = ""
+            dstTargetVerified = false
+            setTargetStatus("Select a destination folder.", false)
+            return
+        }
+        dstAccountId = "folder:" + dstPath
+        dstAccountLabel = dstPath
+        if (srcKey() === "folder") {
+            var srcPath = normalizePath(sourceFolderField.text)
+            if (srcPath && srcPath === dstPath) {
+                dstTargetVerified = false
+                setTargetStatus("Source and destination cannot be the same folder.", true)
+                return
+            }
+        }
+        dstTargetVerified = true
+        setTargetStatus("Destination ready: " + dstPath, false)
+    }
+
+    function reevaluateConflict() {
+        if (hasSameAccountConflict()) {
+            var msg = (srcKey() === "folder" && dstKey() === "folder")
+                ? "Source and destination cannot be the same folder."
+                : "Destination is the same account as source. Choose a different account."
+            if (isSameProvider())
+                setTargetStatus(msg, true)
+            else
+                setValidation(msg, true)
+        } else if (isSameProvider() && dstTargetVerified && dstAccountLabel !== "") {
+            setTargetStatus("Destination ready: " + dstAccountLabel, false)
+        }
+    }
+
     Timer {
         id: scanDebounce
         interval: 150
@@ -74,21 +192,69 @@ Page {
         var src = srcKey()
         var dst = dstKey()
         sourceApps = []
-        if (!src || !dst) { setValidation("", false); scanDebounce.stop(); return }
-        if (src === dst) {
-            setValidation("Source and destination must be different providers.", true)
+        srcAccountId = ""
+        srcAccountLabel = ""
+        dstAccountId = ""
+        dstAccountLabel = ""
+        dstTargetVerified = false
+        targetAuthUrl = ""
+        setTargetStatus("", false)
+        setValidation("", false)
+
+        if (!src || !dst) {
             scanDebounce.stop()
             return
         }
-        setValidation("", false)
+
+        var same = (src === dst)
+        if (dst === "folder") {
+            updateFolderDestState()
+        } else if (same && (dst === "gdrive" || dst === "onedrive")) {
+            if (backend && backend.hasMigrationStaging(dst)) {
+                targetVerifying = true
+                setTargetStatus("Verifying destination...", false)
+                backend.fetchAccountInfo("dst", dst, backend.migrationStagingPath(dst))
+            } else {
+                setTargetStatus("Sign in to a destination account to migrate within the same provider.", false)
+            }
+        } else if (same && dst === "r2") {
+            loadTargetR2Form()
+            if (backend && backend.hasMigrationStaging("r2")) {
+                targetVerifying = true
+                setTargetStatus("Verifying destination...", false)
+                backend.fetchAccountInfo("dst", "r2", backend.migrationStagingPath("r2"))
+            }
+        } else if (same && dst === "s3") {
+            loadTargetS3Form()
+            if (backend && backend.hasMigrationStaging("s3")) {
+                targetVerifying = true
+                setTargetStatus("Verifying destination...", false)
+                backend.fetchAccountInfo("dst", "s3", backend.migrationStagingPath("s3"))
+            }
+        } else {
+            // Cross-provider cloud migration uses configured destination credentials.
+            dstTargetVerified = true
+            if (backend) backend.fetchAccountInfo("dst", dst, "")
+        }
+
         scanDebounce.restart()
     }
 
     function runScan() {
         var src = srcKey()
-        var dst = dstKey()
-        if (!src || !dst || src === dst) return
-        if (backend) backend.scanProvider(src)
+        if (!src || !backend) return
+        if (src === "folder") {
+            var p = normalizePath(sourceFolderField.text)
+            if (!p) {
+                setValidation("Select a source folder to scan.", false)
+                return
+            }
+            backend.fetchAccountInfo("src", "folder", p)
+            backend.scanProvider("folder", p)
+        } else {
+            backend.fetchAccountInfo("src", src, "")
+            backend.scanProvider(src, "")
+        }
     }
 
     function accountCount() {
@@ -101,15 +267,63 @@ Page {
         return n
     }
 
+    FolderDialog {
+        id: sourceFolderDialog
+        title: "Select Source Folder"
+        onAccepted: {
+            var path = selectedFolder.toString()
+            if (path.startsWith("file://")) path = path.substring(7)
+            sourceFolderField.text = path
+            page.validateAndScan()
+        }
+    }
+
+    FolderDialog {
+        id: destFolderDialog
+        title: "Select Destination Folder"
+        onAccepted: {
+            var path = selectedFolder.toString()
+            if (path.startsWith("file://")) path = path.substring(7)
+            destFolderField.text = path
+            page.updateFolderDestState()
+        }
+    }
+
+    Dialog {
+        id: switchAnywayDialog
+        title: "Switch Active Account"
+        modal: true
+        anchors.centerIn: parent
+        standardButtons: Dialog.Yes | Dialog.No
+        Label {
+            text: "Some files failed to migrate. Switch your active account to the destination anyway? Automatic retry from the previous account will no longer be available."
+            wrapMode: Text.WordWrap
+            width: Math.min(page.width - 80, 420)
+        }
+        onAccepted: {
+            if (backend && backend.promoteMigrationTarget(page.lastDst, page.lastDstTokenPath, page.lastIsSameProvider)) {
+                var r = Object.assign({}, page.lastResult)
+                r.switched = true
+                page.lastResult = r
+            }
+        }
+    }
+
     Component.onCompleted: {
-        // Pre-select the active cloud provider as source, else the first.
         var active = backend ? backend.activeProvider() : ""
+        if (backend && backend.syncFolderPath)
+            sourceFolderField.text = backend.syncFolderPath
+        var effective = (active === "local") ? "folder" : active
         var srcIdx = 0
         for (var i = 0; i < providers.length; i++)
-            if (providers[i].value === active) { srcIdx = i; break }
+            if (providers[i].value === effective) { srcIdx = i; break }
         sourceCombo.currentIndex = srcIdx
         destCombo.currentIndex = (srcIdx === 0) ? 1 : 0
         validateAndScan()
+    }
+
+    Component.onDestruction: {
+        if (backend) backend.cancelMigrationTargetOAuth()
     }
 
     Connections {
@@ -132,9 +346,70 @@ Page {
                 page.setValidation("No cloud data found on source provider.", true)
             else
                 page.setValidation("", false)
+            page.reevaluateConflict()
         }
 
-        // App names/art resolved -- rebind the list so cards refresh.
+        function onMigrationAccountInfoFinished(role, ok, accountId, accountLabel, error) {
+            if (role === "src") {
+                if (ok) {
+                    page.srcAccountId = accountId
+                    page.srcAccountLabel = accountLabel
+                }
+                page.reevaluateConflict()
+                return
+            }
+            page.targetVerifying = false
+            if (ok) {
+                page.dstAccountId = accountId
+                page.dstAccountLabel = accountLabel
+                if (page.isSameProvider())
+                    page.dstTargetVerified = true
+            } else if (page.isSameProvider()) {
+                page.dstAccountId = ""
+                page.dstAccountLabel = ""
+                page.dstTargetVerified = false
+                page.setTargetStatus(error || "Failed to verify destination account.", true)
+            }
+            page.reevaluateConflict()
+        }
+
+        function onMigrationTargetAuthStatus(message) {
+            page.setTargetStatus(message, false)
+        }
+
+        function onMigrationTargetBrowserFailed(url) {
+            page.targetAuthUrl = url
+            page.setTargetStatus("Could not open browser. Copy the URL below:", false)
+        }
+
+        function onMigrationTargetAuthFinished(provider, ok, error) {
+            page.targetAuthRunning = false
+            page.targetAuthUrl = ""
+            if (!ok) {
+                page.setTargetStatus("Sign-in failed: " + error, true)
+                return
+            }
+            if (backend && provider === page.dstKey()) {
+                page.targetVerifying = true
+                page.setTargetStatus("Verifying destination...", false)
+                backend.fetchAccountInfo("dst", provider, backend.migrationStagingPath(provider))
+            }
+        }
+
+        function onMigrationTargetVerifyFinished(provider, ok, error) {
+            if (!ok) {
+                page.targetVerifying = false
+                page.dstTargetVerified = false
+                page.setTargetStatus("Verification failed: " + error, true)
+                return
+            }
+            if (backend && provider === page.dstKey()) {
+                if (provider === "r2") page.loadTargetR2Form()
+                else if (provider === "s3") page.loadTargetS3Form()
+                backend.fetchAccountInfo("dst", provider, backend.migrationStagingPath(provider))
+            }
+        }
+
         function onAppNamesResolved() {
             var tmp = page.sourceApps
             page.sourceApps = []
@@ -171,14 +446,17 @@ Page {
     }
 
     // ── Config phase ────────────────────────────────────────────────────
-    // No outer ScrollView: the games list scrolls itself; everything else fits.
-    ColumnLayout {
-        id: configColumn
+    ScrollView {
         anchors.fill: parent
-        spacing: 12
+        contentWidth: availableWidth
         visible: page.phase === "config"
 
-        Item { height: 8 }
+        ColumnLayout {
+            id: configColumn
+            width: parent.width
+            spacing: 12
+
+            Item { height: 8 }
 
             Label {
                 text: "Migrate Cloud Saves"
@@ -188,8 +466,8 @@ Page {
             }
 
             Label {
-                text: "Copy all your cloud saves from one provider to another. "
-                    + "The destination becomes your active provider when the migration succeeds."
+                text: "Copy all your cloud saves from one provider or account to another. "
+                    + "The destination becomes your active provider when the migration completes cleanly."
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
                 Layout.leftMargin: 20
@@ -216,6 +494,7 @@ Page {
                 }
             }
 
+            // Source & Destination selector card.
             Frame {
                 Layout.fillWidth: true
                 Layout.leftMargin: 20
@@ -236,16 +515,25 @@ Page {
                             ComboBox {
                                 id: sourceCombo
                                 Layout.fillWidth: true
+                                enabled: !page.targetAuthRunning
                                 model: providers.map(function(p) { return p.name })
                                 onCurrentIndexChanged: page.validateAndScan()
+                            }
+                            Label {
+                                text: page.srcAccountLabel
+                                visible: page.srcAccountLabel !== ""
+                                opacity: 0.7
+                                font.pointSize: 9
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
                             }
                         }
 
                         Label {
                             text: "\u2192"
                             font.pointSize: 18
-                            Layout.alignment: Qt.AlignBottom
-                            Layout.bottomMargin: 4
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 22
                         }
 
                         ColumnLayout {
@@ -255,8 +543,17 @@ Page {
                             ComboBox {
                                 id: destCombo
                                 Layout.fillWidth: true
+                                enabled: !page.targetAuthRunning
                                 model: providers.map(function(p) { return p.name })
                                 onCurrentIndexChanged: page.validateAndScan()
+                            }
+                            Label {
+                                text: page.dstAccountLabel
+                                visible: page.dstAccountLabel !== ""
+                                opacity: 0.7
+                                font.pointSize: 9
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
                             }
                         }
                     }
@@ -266,6 +563,216 @@ Page {
                         visible: page.validationText !== ""
                         color: page.validationError ? "#E04040" : palette.text
                         opacity: page.validationError ? 1.0 : 0.7
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                }
+            }
+
+            // Source folder picker (when source is Folder / Local).
+            Frame {
+                visible: page.srcKey() === "folder"
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 8
+                    Label { text: "Source Folder"; font.bold: true }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        TextField {
+                            id: sourceFolderField
+                            Layout.fillWidth: true
+                            placeholderText: "/path/to/source/folder"
+                            onEditingFinished: page.validateAndScan()
+                        }
+                        Button {
+                            text: "Browse..."
+                            onClicked: sourceFolderDialog.open()
+                        }
+                    }
+                }
+            }
+
+            // Destination target setup (same-provider or Folder destination).
+            Frame {
+                visible: page.isSameProvider() || page.dstKey() === "folder"
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 10
+
+                    Label {
+                        text: page.dstKey() === "folder" ? "Destination Folder" : "Destination Account"
+                        font.bold: true
+                    }
+
+                    // Folder destination
+                    RowLayout {
+                        visible: page.dstKey() === "folder"
+                        Layout.fillWidth: true
+                        spacing: 8
+                        TextField {
+                            id: destFolderField
+                            Layout.fillWidth: true
+                            placeholderText: "/path/to/destination/folder"
+                            onTextChanged: page.updateFolderDestState()
+                        }
+                        Button {
+                            text: "Browse..."
+                            onClicked: destFolderDialog.open()
+                        }
+                    }
+
+                    // OAuth destination (Google Drive / OneDrive same-provider)
+                    ColumnLayout {
+                        visible: page.isSameProvider() && (page.dstKey() === "gdrive" || page.dstKey() === "onedrive")
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        RowLayout {
+                            spacing: 8
+                            Button {
+                                text: page.dstTargetVerified ? "Change Account" : "Sign in to Destination Account"
+                                highlighted: !page.dstTargetVerified
+                                enabled: !page.targetAuthRunning && !page.targetVerifying
+                                onClicked: {
+                                    page.targetAuthRunning = true
+                                    page.setTargetStatus("Opening browser...", false)
+                                    if (backend) backend.startMigrationTargetOAuth(page.dstKey())
+                                }
+                            }
+                            Button {
+                                text: "Cancel"
+                                visible: page.targetAuthRunning
+                                onClicked: {
+                                    page.targetAuthRunning = false
+                                    if (backend) backend.cancelMigrationTargetOAuth()
+                                    page.setTargetStatus("Sign-in cancelled.", false)
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            visible: page.targetAuthUrl !== ""
+                            Layout.fillWidth: true
+                            spacing: 8
+                            TextField {
+                                id: targetAuthUrlField
+                                readOnly: true
+                                selectByMouse: true
+                                text: page.targetAuthUrl
+                                Layout.fillWidth: true
+                                font.pointSize: 8
+                            }
+                            Button {
+                                text: "Copy"
+                                onClicked: {
+                                    targetAuthUrlField.selectAll()
+                                    targetAuthUrlField.copy()
+                                    targetAuthUrlField.deselect()
+                                }
+                            }
+                        }
+                    }
+
+                    // R2 destination form (same-provider R2 -> R2)
+                    ColumnLayout {
+                        visible: page.isSameProvider() && page.dstKey() === "r2"
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        TextField { id: destR2AccountIdField; Layout.fillWidth: true; placeholderText: "Account ID (32-char hex)" }
+                        TextField { id: destR2AccessKeyField; Layout.fillWidth: true; placeholderText: "Access Key ID" }
+                        TextField {
+                            id: destR2SecretField
+                            Layout.fillWidth: true
+                            echoMode: TextInput.Password
+                            placeholderText: page.r2TargetHasSecret ? "Secret Access Key (leave blank to keep staged)" : "Secret Access Key"
+                        }
+                        TextField { id: destR2BucketField; Layout.fillWidth: true; placeholderText: "Bucket" }
+                        TextField { id: destR2KeyPrefixField; Layout.fillWidth: true; placeholderText: "Key Prefix (optional)" }
+                        TextField { id: destR2EndpointField; Layout.fillWidth: true; placeholderText: "Endpoint (optional)" }
+
+                        Button {
+                            text: page.targetVerifying ? "Verifying..." : "Save & Verify Destination"
+                            highlighted: !page.dstTargetVerified
+                            enabled: !page.targetVerifying
+                            onClicked: {
+                                page.targetVerifying = true
+                                page.dstTargetVerified = false
+                                page.setTargetStatus("Verifying destination...", false)
+                                if (backend) {
+                                    backend.saveAndVerifyMigrationTargetR2(
+                                        destR2AccountIdField.text,
+                                        destR2AccessKeyField.text,
+                                        destR2SecretField.text,
+                                        destR2BucketField.text,
+                                        destR2KeyPrefixField.text,
+                                        destR2EndpointField.text)
+                                }
+                            }
+                        }
+                    }
+
+                    // S3 destination form (same-provider S3 -> S3)
+                    ColumnLayout {
+                        visible: page.isSameProvider() && page.dstKey() === "s3"
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        TextField { id: destS3EndpointField; Layout.fillWidth: true; placeholderText: "Endpoint (e.g. s3.us-east-1.amazonaws.com)" }
+                        TextField { id: destS3AccessKeyField; Layout.fillWidth: true; placeholderText: "Access Key ID" }
+                        TextField {
+                            id: destS3SecretField
+                            Layout.fillWidth: true
+                            echoMode: TextInput.Password
+                            placeholderText: page.s3TargetHasSecret ? "Secret Access Key (leave blank to keep staged)" : "Secret Access Key"
+                        }
+                        TextField { id: destS3BucketField; Layout.fillWidth: true; placeholderText: "Bucket" }
+                        TextField { id: destS3RegionField; Layout.fillWidth: true; placeholderText: "Region (e.g. us-east-1)" }
+                        TextField { id: destS3KeyPrefixField; Layout.fillWidth: true; placeholderText: "Key Prefix (optional)" }
+                        CheckBox { id: destS3SignPayloadCheck; text: "Sign request payloads (SHA-256 body hash)" }
+                        CheckBox { id: destS3InsecureHttpCheck; text: "Allow plain HTTP endpoints (insecure)" }
+                        CheckBox { id: destS3InsecureTlsCheck; text: "Skip TLS certificate verification (insecure)" }
+                        TextField { id: destS3CaCertField; Layout.fillWidth: true; placeholderText: "CA Certificate Path (optional)" }
+
+                        Button {
+                            text: page.targetVerifying ? "Verifying..." : "Save & Verify Destination"
+                            highlighted: !page.dstTargetVerified
+                            enabled: !page.targetVerifying
+                            onClicked: {
+                                page.targetVerifying = true
+                                page.dstTargetVerified = false
+                                page.setTargetStatus("Verifying destination...", false)
+                                if (backend) {
+                                    backend.saveAndVerifyMigrationTargetS3(
+                                        destS3AccessKeyField.text,
+                                        destS3SecretField.text,
+                                        destS3BucketField.text,
+                                        destS3EndpointField.text,
+                                        destS3RegionField.text,
+                                        destS3KeyPrefixField.text,
+                                        destS3SignPayloadCheck.checked,
+                                        destS3InsecureHttpCheck.checked,
+                                        destS3InsecureTlsCheck.checked,
+                                        destS3CaCertField.text)
+                                }
+                            }
+                        }
+                    }
+
+                    Label {
+                        text: page.targetStatusText
+                        visible: page.targetStatusText !== ""
+                        color: page.targetStatusError ? "#E04040" : palette.text
+                        opacity: page.targetStatusError ? 1.0 : 0.75
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
@@ -298,7 +805,7 @@ Page {
                 font.bold: true
             }
 
-            // Scanned games; clamped and independently scrollable so Start stays visible.
+            // Scanned games list.
             Frame {
                 visible: page.sourceApps.length > 0 && !page.scanning
                 Layout.fillWidth: true
@@ -306,7 +813,6 @@ Page {
                 Layout.rightMargin: 20
                 padding: 4
 
-                // ~72px per card; show up to 3 before scrolling.
                 readonly property int rowHeight: 72
                 readonly property int maxVisibleRows: 3
 
@@ -377,23 +883,23 @@ Page {
                 }
             }
 
-            Item { Layout.fillHeight: true; Layout.minimumHeight: 8 }
-
             RowLayout {
                 Layout.fillWidth: true
                 Layout.leftMargin: 20
                 Layout.rightMargin: 20
-                Layout.bottomMargin: 12
+                Layout.topMargin: 8
+                Layout.bottomMargin: 20
 
                 Item { Layout.fillWidth: true }
 
                 Button {
                     text: "Start Migration"
                     highlighted: true
-                    enabled: !page.scanning && page.sourceApps.length > 0 && page.srcKey() !== page.dstKey()
+                    enabled: page.canStartMigration()
                     onClicked: page.beginMigration()
                 }
             }
+        }
     }
 
     // ── Progress phase ──────────────────────────────────────────────────
@@ -406,10 +912,18 @@ Page {
         Item { Layout.fillHeight: true }
 
         Label {
-            text: page.providerLabel(page.srcKey()) + "  \u2192  " + page.providerLabel(page.dstKey())
+            text: {
+                var sName = page.providerLabel(page.lastSrc || page.srcKey())
+                var dName = page.providerLabel(page.lastDst || page.dstKey())
+                if (page.lastIsSameProvider && page.lastSrcLabel !== "" && page.lastDstLabel !== "")
+                    return sName + " (" + page.lastSrcLabel + ")  \u2192  " + dName + " (" + page.lastDstLabel + ")"
+                return sName + "  \u2192  " + dName
+            }
             font.pointSize: 15
             font.bold: true
-            Layout.alignment: Qt.AlignHCenter
+            wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
+            Layout.fillWidth: true
         }
 
         ProgressBar {
@@ -464,12 +978,12 @@ Page {
         property bool cancelled: r.cancelled === true
         property bool hasError: r.error !== undefined && r.error !== ""
         property bool hasFailed: (r.failed ? r.failed : 0) > 0
+        property bool isSame: r.isSameProvider === true
 
         Frame {
             id: resultBox
             Layout.fillWidth: true
 
-            // Only warn/error states get a tint; success is plain.
             property color accent: resultLayout.cancelled || resultLayout.hasFailed
                 ? "#C88A2C"
                 : (resultLayout.hasError ? "#C43B3B" : "transparent")
@@ -517,6 +1031,8 @@ Page {
                         if (p.hasFailed) s += "  |  Failed: " + r.failed
                         s += "\nTotal transferred: " + page.formatBytes(r.totalBytes ? r.totalBytes : 0)
                         if (p.hasFailed && r.lastError) s += "\nLast error: " + r.lastError
+                        if (p.hasFailed && p.isSame && r.switched !== true)
+                            s += "\n\nActive account kept unchanged so you can retry failed files."
                         return s
                     }
                 }
@@ -526,7 +1042,12 @@ Page {
                     wrapMode: Text.WordWrap
                     visible: resultLayout.r.switched === true
                     opacity: 0.85
-                    text: "Now using " + page.providerLabel(page.dstKey()) + " as your active provider."
+                    text: {
+                        var label = page.providerLabel(page.lastDst || page.dstKey())
+                        if (page.lastIsSameProvider && page.lastDstLabel !== "")
+                            label += " (" + page.lastDstLabel + ")"
+                        return "Now using " + label + " as your active provider.\nIf Steam is running, restart Steam to use the new account."
+                    }
                 }
             }
         }
@@ -535,12 +1056,23 @@ Page {
 
         RowLayout {
             Layout.fillWidth: true
+            spacing: 8
             Item { Layout.fillWidth: true }
 
             Button {
+                text: "Switch to Destination Account"
+                visible: resultLayout.hasFailed && !resultLayout.hasError &&
+                         resultLayout.isSame && resultLayout.r.switched !== true &&
+                         ((resultLayout.r.migrated || 0) > 0 || (resultLayout.r.skipped || 0) > 0)
+                onClicked: switchAnywayDialog.open()
+            }
+
+            Button {
                 text: "Retry"
-                visible: resultLayout.hasFailed && !resultLayout.hasError
-                onClicked: page.beginMigration()
+                visible: resultLayout.hasFailed && !resultLayout.hasError && resultLayout.r.switched !== true
+                onClicked: page.runMigration(page.lastSrc, page.lastDst,
+                    page.lastSrcTokenPath, page.lastDstTokenPath,
+                    page.lastIsSameProvider, page.lastSrcLabel, page.lastDstLabel)
             }
 
             Button {
@@ -559,22 +1091,39 @@ Page {
     function beginMigration() {
         var src = srcKey()
         var dst = dstKey()
-        if (!src || !dst || src === dst) return
+        if (!src || !dst || !backend) return
+
+        var same = (src === dst)
+        var srcTok = (src === "folder") ? normalizePath(sourceFolderField.text) : ""
+        var dstTok = (dst === "folder")
+            ? normalizePath(destFolderField.text)
+            : (same ? backend.migrationStagingPath(dst) : "")
+
+        runMigration(src, dst, srcTok, dstTok, same, srcAccountLabel, dstAccountLabel)
+    }
+
+    function runMigration(src, dst, srcTok, dstTok, same, sLabel, dLabel) {
         if (!backend) return
 
-        // Light pre-flight credential checks (CLI does the real auth test).
-        var s = backend.checkProviderCredentials(src)
+        var s = backend.checkProviderCredentials(src, srcTok)
         if (!s.ok) {
             setValidation("Source (" + providerLabel(src) + "): " + s.message, true)
             return
         }
-        var d = backend.checkProviderCredentials(dst)
+        var d = backend.checkProviderCredentials(dst, dstTok)
         if (!d.ok) {
             setValidation("Destination (" + providerLabel(dst) + "): " + d.message, true)
             return
         }
 
-        // Reset progress state and switch phase.
+        lastSrc = src
+        lastDst = dst
+        lastSrcTokenPath = srcTok
+        lastDstTokenPath = dstTok
+        lastIsSameProvider = same
+        lastSrcLabel = sLabel
+        lastDstLabel = dLabel
+
         indeterminate = true
         progDone = 0
         progTotal = 0
@@ -584,6 +1133,6 @@ Page {
         lastResult = null
         phase = "progress"
 
-        backend.startMigration(src, dst)
+        backend.startMigration(src, dst, srcTok, dstTok)
     }
 }

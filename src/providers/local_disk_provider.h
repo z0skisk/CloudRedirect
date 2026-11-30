@@ -9,6 +9,7 @@ public:
     bool Init(const std::string& rootPath) override;
     void Shutdown() override {}
     bool IsAuthenticated() const override { return true; }
+    bool GetAccountIdentity(AccountIdentity& out) override;
 
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;

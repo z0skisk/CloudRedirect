@@ -2023,6 +2023,57 @@ Are you sure?</value>
   <data name="Migration_ScanningSource" xml:space="preserve">
     <value>Scanning source provider...</value>
   </data>
+  <data name="Migration_TargetAccountTitle" xml:space="preserve">
+    <value>Destination Account</value>
+  </data>
+  <data name="Migration_SignInTarget" xml:space="preserve">
+    <value>Sign in to Destination Account</value>
+  </data>
+  <data name="Migration_ChangeAccount" xml:space="preserve">
+    <value>Change Account</value>
+  </data>
+  <data name="Migration_SaveVerifyTarget" xml:space="preserve">
+    <value>Save &amp; Verify Destination</value>
+  </data>
+  <data name="Migration_SameAccount" xml:space="preserve">
+    <value>Destination is the same account as source. Please choose a different account.</value>
+  </data>
+  <data name="Migration_SameFolder" xml:space="preserve">
+    <value>Source and destination cannot be the same folder.</value>
+  </data>
+  <data name="Migration_NeedTargetAccount" xml:space="preserve">
+    <value>Sign in or configure a destination account to migrate within the same provider.</value>
+  </data>
+  <data name="Migration_NeedSourceFolder" xml:space="preserve">
+    <value>Select a source folder to scan.</value>
+  </data>
+  <data name="Migration_NeedDestFolder" xml:space="preserve">
+    <value>Select a destination folder.</value>
+  </data>
+  <data name="Migration_SourceFolder" xml:space="preserve">
+    <value>Source Folder</value>
+  </data>
+  <data name="Migration_DestFolder" xml:space="preserve">
+    <value>Destination Folder</value>
+  </data>
+  <data name="Migration_TargetReady" xml:space="preserve">
+    <value>Destination ready: {0}</value>
+  </data>
+  <data name="Migration_VerifyingTarget" xml:space="preserve">
+    <value>Verifying destination...</value>
+  </data>
+  <data name="Migration_WaitingForBrowser" xml:space="preserve">
+    <value>Waiting for sign-in in your browser...</value>
+  </data>
+  <data name="Migration_SwitchAnywayConfirm" xml:space="preserve">
+    <value>Some files failed to migrate. Switch your active account to the destination anyway? Automatic retry from the previous account will no longer be available.</value>
+  </data>
+  <data name="Migration_RestartSteamHint" xml:space="preserve">
+    <value>If Steam is running, restart Steam to use the new account.</value>
+  </data>
+  <data name="Migration_PartialKeepSource" xml:space="preserve">
+    <value>Active account kept unchanged so you can retry failed files.</value>
+  </data>
 
   <data name="Nav_SyncHistory" xml:space="preserve">
     <value>Sync History</value>

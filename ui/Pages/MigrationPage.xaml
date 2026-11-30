@@ -78,14 +78,21 @@
                             <ComboBox x:Name="SourceCombo"
                                       HorizontalAlignment="Stretch"
                                       SelectionChanged="Provider_SelectionChanged" />
+                            <TextBlock x:Name="SourceAccountText"
+                                       Text=""
+                                       FontSize="12"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       Visibility="Collapsed"
+                                       Margin="0,6,0,0" />
                         </StackPanel>
 
                         <ui:SymbolIcon Grid.Column="1"
                                        Symbol="ArrowRight24"
                                        FontSize="24"
-                                       VerticalAlignment="Bottom"
+                                       VerticalAlignment="Top"
                                        Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                       Margin="16,0,16,4" />
+                                       Margin="16,26,16,0" />
 
                         <StackPanel Grid.Column="2">
                             <TextBlock Text="{res:Loc Migration_Destination}"
@@ -95,8 +102,238 @@
                             <ComboBox x:Name="DestCombo"
                                       HorizontalAlignment="Stretch"
                                       SelectionChanged="Provider_SelectionChanged" />
+                            <TextBlock x:Name="DestAccountText"
+                                       Text=""
+                                       FontSize="12"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       Visibility="Collapsed"
+                                       Margin="0,6,0,0" />
                         </StackPanel>
                     </Grid>
+                </Border>
+
+                <!-- Source folder picker (when source is Folder / Local) -->
+                <Border x:Name="SourceFolderBorder"
+                        Background="{DynamicResource ControlFillColorDefaultBrush}"
+                        CornerRadius="8"
+                        Padding="16"
+                        Margin="0,0,0,16"
+                        Visibility="Collapsed">
+                    <StackPanel>
+                        <TextBlock Text="{res:Loc Migration_SourceFolder}"
+                                   FontSize="13" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                   Margin="0,0,0,8" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <ui:TextBox x:Name="SourceFolderBox"
+                                        Grid.Column="0"
+                                        PlaceholderText="{res:Loc CloudProvider_SyncFolderPlaceholder}"
+                                        LostFocus="FolderBox_LostFocus" />
+                            <ui:Button Grid.Column="1"
+                                       Content="{res:Loc CloudProvider_Browse}"
+                                       Margin="8,0,0,0"
+                                       Click="BrowseSourceFolder_Click" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Destination target setup (when same provider or destination is Folder / Local) -->
+                <Border x:Name="DestTargetBorder"
+                        Background="{DynamicResource ControlFillColorDefaultBrush}"
+                        CornerRadius="8"
+                        Padding="16"
+                        Margin="0,0,0,16"
+                        Visibility="Collapsed">
+                    <StackPanel>
+                        <TextBlock x:Name="DestTargetHeader"
+                                   Text="{res:Loc Migration_TargetAccountTitle}"
+                                   FontSize="14" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                   Margin="0,0,0,8" />
+
+                        <!-- Folder destination -->
+                        <StackPanel x:Name="DestFolderPanel" Visibility="Collapsed">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ui:TextBox x:Name="DestFolderBox"
+                                            Grid.Column="0"
+                                            PlaceholderText="{res:Loc CloudProvider_SyncFolderPlaceholder}"
+                                            TextChanged="DestFolderBox_TextChanged" />
+                                <ui:Button Grid.Column="1"
+                                           Content="{res:Loc CloudProvider_Browse}"
+                                           Margin="8,0,0,0"
+                                           Click="BrowseDestFolder_Click" />
+                            </Grid>
+                        </StackPanel>
+
+                        <!-- OAuth destination (Google Drive / OneDrive same-provider) -->
+                        <StackPanel x:Name="DestOAuthPanel" Visibility="Collapsed">
+                            <TextBlock x:Name="DestOAuthStatusText"
+                                       Text="{res:Loc Migration_NeedTargetAccount}"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,12" />
+                            <StackPanel Orientation="Horizontal">
+                                <ui:Button x:Name="DestSignInButton"
+                                           Content="{res:Loc Migration_SignInTarget}"
+                                           Icon="{ui:SymbolIcon PersonKey20}"
+                                           Appearance="Primary"
+                                           Click="DestSignIn_Click"
+                                           Margin="0,0,8,0" />
+                                <ui:Button x:Name="DestCancelAuthButton"
+                                           Content="{res:Loc CloudProvider_Cancel}"
+                                           Icon="{ui:SymbolIcon Dismiss24}"
+                                           Click="DestCancelAuth_Click"
+                                           Visibility="Collapsed" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- R2 destination form (same-provider R2 -> R2) -->
+                        <StackPanel x:Name="DestR2Panel" Visibility="Collapsed">
+                            <TextBlock Text="{res:Loc CloudProvider_R2AccountId}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestR2AccountIdBox"
+                                        PlaceholderText="e.g. 1a2b3c4d5e6f..."
+                                        Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_R2AccessKeyId}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestR2AccessKeyBox"
+                                        PlaceholderText="R2 access key id"
+                                        Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_R2SecretKey}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <PasswordBox x:Name="DestR2SecretKeyBox"
+                                         Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_R2Bucket}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestR2BucketBox"
+                                        PlaceholderText="bucket name"
+                                        Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_R2KeyPrefix}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestR2KeyPrefixBox"
+                                        PlaceholderText="e.g. cloudredirect/"
+                                        Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_R2Endpoint}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestR2EndpointBox"
+                                        PlaceholderText="leave blank for &lt;account&gt;.r2.cloudflarestorage.com"
+                                        Margin="0,0,0,12" />
+
+                            <StackPanel Orientation="Horizontal">
+                                <ui:Button x:Name="DestR2SaveVerifyButton"
+                                           Content="{res:Loc Migration_SaveVerifyTarget}"
+                                           Icon="{ui:SymbolIcon PlugConnected24}"
+                                           Appearance="Primary"
+                                           Click="DestR2SaveVerify_Click" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- S3 destination form (same-provider S3 -> S3) -->
+                        <StackPanel x:Name="DestS3Panel" Visibility="Collapsed">
+                            <TextBlock Text="{res:Loc CloudProvider_S3Endpoint}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestS3EndpointBox"
+                                        PlaceholderText="e.g. s3.us-east-1.amazonaws.com or minio.example.com:9000"
+                                        Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_S3AccessKeyId}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestS3AccessKeyBox"
+                                        PlaceholderText="access key id"
+                                        Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_S3SecretKey}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <PasswordBox x:Name="DestS3SecretKeyBox"
+                                         Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_S3Bucket}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestS3BucketBox"
+                                        PlaceholderText="bucket name"
+                                        Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_S3Region}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestS3RegionBox"
+                                        PlaceholderText="e.g. us-east-1"
+                                        Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_S3KeyPrefix}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <ui:TextBox x:Name="DestS3KeyPrefixBox"
+                                        PlaceholderText="e.g. cloudredirect/"
+                                        Margin="0,0,0,10" />
+
+                            <CheckBox x:Name="DestS3SignPayloadCheck"
+                                      Content="{res:Loc CloudProvider_S3SignPayload}"
+                                      Margin="0,0,0,4" />
+                            <CheckBox x:Name="DestS3InsecureHttpCheck"
+                                      Content="{res:Loc CloudProvider_S3AllowInsecureHttp}"
+                                      Margin="0,0,0,4" />
+                            <CheckBox x:Name="DestS3InsecureTlsCheck"
+                                      Content="{res:Loc CloudProvider_S3AllowInsecureTls}"
+                                      Margin="0,0,0,10" />
+
+                            <TextBlock Text="{res:Loc CloudProvider_S3CaCertPath}"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       Margin="0,0,0,4" />
+                            <Grid Margin="0,0,0,12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ui:TextBox x:Name="DestS3CaCertBox"
+                                            Grid.Column="0"
+                                            PlaceholderText="e.g. C:\path\to\ca.pem" />
+                                <ui:Button Grid.Column="1"
+                                           Content="{res:Loc CloudProvider_Browse}"
+                                           Margin="8,0,0,0"
+                                           Click="DestS3BrowseCaCert_Click" />
+                            </Grid>
+
+                            <StackPanel Orientation="Horizontal">
+                                <ui:Button x:Name="DestS3SaveVerifyButton"
+                                           Content="{res:Loc Migration_SaveVerifyTarget}"
+                                           Icon="{ui:SymbolIcon PlugConnected24}"
+                                           Appearance="Primary"
+                                           Click="DestS3SaveVerify_Click" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <TextBlock x:Name="DestTargetStatusText"
+                                   Text=""
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   TextWrapping="Wrap"
+                                   Visibility="Collapsed"
+                                   Margin="0,10,0,0" />
+                    </StackPanel>
                 </Border>
 
                 <!-- Validation / status message -->

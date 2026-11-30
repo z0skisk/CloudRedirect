@@ -1971,6 +1971,57 @@ Esto puede causar pérdida de datos en algunos casos.
   <data name="Migration_ScanningSource" xml:space="preserve">
     <value>Escaneando proveedor de origen...</value>
   </data>
+  <data name="Migration_TargetAccountTitle" xml:space="preserve">
+    <value>Cuenta de destino</value>
+  </data>
+  <data name="Migration_SignInTarget" xml:space="preserve">
+    <value>Iniciar sesión en la cuenta de destino</value>
+  </data>
+  <data name="Migration_ChangeAccount" xml:space="preserve">
+    <value>Cambiar cuenta</value>
+  </data>
+  <data name="Migration_SaveVerifyTarget" xml:space="preserve">
+    <value>Guardar y verificar destino</value>
+  </data>
+  <data name="Migration_SameAccount" xml:space="preserve">
+    <value>El destino es la misma cuenta que el origen. Elige una cuenta diferente.</value>
+  </data>
+  <data name="Migration_SameFolder" xml:space="preserve">
+    <value>El origen y el destino no pueden ser la misma carpeta.</value>
+  </data>
+  <data name="Migration_NeedTargetAccount" xml:space="preserve">
+    <value>Inicia sesión o configura una cuenta de destino para migrar dentro del mismo proveedor.</value>
+  </data>
+  <data name="Migration_NeedSourceFolder" xml:space="preserve">
+    <value>Selecciona una carpeta de origen para escanear.</value>
+  </data>
+  <data name="Migration_NeedDestFolder" xml:space="preserve">
+    <value>Selecciona una carpeta de destino.</value>
+  </data>
+  <data name="Migration_SourceFolder" xml:space="preserve">
+    <value>Carpeta de origen</value>
+  </data>
+  <data name="Migration_DestFolder" xml:space="preserve">
+    <value>Carpeta de destino</value>
+  </data>
+  <data name="Migration_TargetReady" xml:space="preserve">
+    <value>Destino listo: {0}</value>
+  </data>
+  <data name="Migration_VerifyingTarget" xml:space="preserve">
+    <value>Verificando destino...</value>
+  </data>
+  <data name="Migration_WaitingForBrowser" xml:space="preserve">
+    <value>Esperando inicio de sesión en tu navegador...</value>
+  </data>
+  <data name="Migration_SwitchAnywayConfirm" xml:space="preserve">
+    <value>Algunos archivos no se pudieron migrar. ¿Cambiar la cuenta activa al destino de todos modos? Ya no podrás reintentar automáticamente desde la cuenta anterior.</value>
+  </data>
+  <data name="Migration_RestartSteamHint" xml:space="preserve">
+    <value>Si Steam está en ejecución, reinicia Steam para usar la nueva cuenta.</value>
+  </data>
+  <data name="Migration_PartialKeepSource" xml:space="preserve">
+    <value>La cuenta activa se mantuvo sin cambios para que puedas reintentar los archivos fallidos.</value>
+  </data>
   <data name="Nav_SyncHistory" xml:space="preserve">
     <value>Historial de sincronización</value>
   </data>
