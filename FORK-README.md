@@ -31,6 +31,7 @@ Optionally it also syncs achievements, stats and playtime for those games (`sync
 | Save versions | **Versions** button per game in Sync History: the current cloud save, earlier cloud saves (rebuilt per file from the versions `keep_previous_versions` keeps), the local backup and the other-save-folder backup, with date, file count and size. Restoring writes only the files that differ, after copying the ones it replaces to a local backup. Exit Steam first |
 | Delete achievements, reset stats or playtime | App: **Achievements & Playtime** tab. Delete one or all achievements, reset all stats (achievements, stats and playtime) or only playtime, locally and in the cloud. Applied the next time Steam starts |
 | Update channel | The DLL and app check this fork for updates. With no releases here, an upstream release never replaces your build; update by building again |
+| Custom Google Drive OAuth client | Optional `%AppData%\CloudRedirect\gdrive_oauth.json` (`client_id`, `client_secret`, optional `scope`) overrides the shared `clasp` OAuth client to avoid `HTTP 403 rateLimitExceeded` on Google Drive; falls back to the built-in client when absent |
 
 ## Configuration
 
@@ -43,6 +44,19 @@ Settings live in `%AppData%\CloudRedirect\config.json`. Keys this fork reads:
 | `keep_previous_versions` | `2` | Previous versions of each save file kept in the cloud (`0` = delete them as upstream does) |
 | `local_backups_kept` | `1` | Local backups kept per game (`0` = off) |
 | `local_backups_max_days` | `30` | Local backups older than this are deleted (`0` = never) |
+
+### Custom Google Drive OAuth client
+
+To avoid `HTTP 403 rateLimitExceeded` from the shared `clasp` OAuth client, create `%AppData%\CloudRedirect\gdrive_oauth.json` with your own Google Cloud Desktop OAuth credentials:
+
+```json
+{
+  "client_id": "YOUR_CLIENT_ID.apps.googleusercontent.com",
+  "client_secret": "YOUR_CLIENT_SECRET"
+}
+```
+
+An optional `"scope"` key overrides the default `https://www.googleapis.com/auth/drive.file` (for example `https://www.googleapis.com/auth/drive` to keep accessing an existing `CloudRedirect/` folder created under a different client ID). Both the DLL and companion app read this file at runtime and fall back to the built-in `clasp` credentials when it is missing. Re-sign in to Google Drive in the app after adding or changing it.
 
 ## Building on Windows
 

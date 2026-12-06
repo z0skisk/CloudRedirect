@@ -364,14 +364,38 @@ public sealed class OAuthService : IDisposable
 
     // --- private helpers ---
 
+    private static (string ClientId, string ClientSecret, string Scope) LoadGDriveOAuthConfig()
+    {
+        try
+        {
+            var cfgPath = Path.Combine(SteamDetector.GetConfigDir(), "gdrive_oauth.json");
+            if (File.Exists(cfgPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(cfgPath));
+                var root = doc.RootElement;
+                string? id = root.TryGetProperty("client_id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+                    ? idEl.GetString() : null;
+                string? secret = root.TryGetProperty("client_secret", out var secEl) && secEl.ValueKind == JsonValueKind.String
+                    ? secEl.GetString() : null;
+                string? scope = root.TryGetProperty("scope", out var scEl) && scEl.ValueKind == JsonValueKind.String
+                    ? scEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(secret))
+                    return (id.Trim(), secret.Trim(), string.IsNullOrWhiteSpace(scope) ? GDriveScope : scope.Trim());
+            }
+        }
+        catch { }
+        return (GDriveClientId, GDriveClientSecret, GDriveScope);
+    }
+
     private static string BuildGDriveAuthUrl(string redirectUri, string state, string codeChallenge, bool selectAccount)
     {
+        var (clientId, _, scope) = LoadGDriveOAuthConfig();
         string prompt = selectAccount ? "select_account consent" : "consent";
         return $"{GDriveAuthUrl}" +
-               $"?client_id={Uri.EscapeDataString(GDriveClientId)}" +
+               $"?client_id={Uri.EscapeDataString(clientId)}" +
                $"&redirect_uri={Uri.EscapeDataString(redirectUri)}" +
                $"&response_type=code" +
-               $"&scope={Uri.EscapeDataString(GDriveScope)}" +
+               $"&scope={Uri.EscapeDataString(scope)}" +
                $"&access_type=offline" +
                $"&prompt={Uri.EscapeDataString(prompt)}" +
                $"&state={Uri.EscapeDataString(state)}" +
@@ -459,11 +483,12 @@ public sealed class OAuthService : IDisposable
     private async Task<TokenResult?> ExchangeGDriveCodeAsync(
         string code, string redirectUri, string codeVerifier, CancellationToken cancel)
     {
+        var (clientId, clientSecret, _) = LoadGDriveOAuthConfig();
         var body = new FormUrlEncodedContent(new Dictionary<string, string>
         {
             ["code"] = code,
-            ["client_id"] = GDriveClientId,
-            ["client_secret"] = GDriveClientSecret,
+            ["client_id"] = clientId,
+            ["client_secret"] = clientSecret,
             ["redirect_uri"] = redirectUri,
             ["grant_type"] = "authorization_code",
             ["code_verifier"] = codeVerifier

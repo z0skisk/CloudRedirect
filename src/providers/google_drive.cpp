@@ -1,4 +1,5 @@
 #include "google_drive_provider.h"
+#include "file_util.h"
 #include "http_util.h"
 #include "json.h"
 #include "log.h"
@@ -22,14 +23,38 @@ using HttpUtil::Iso8601ToUnix;
 using HttpUtil::UnixToIso8601;
 using HttpUtil::HttpResp;
 
-// clasp (Google's Apps Script CLI) OAuth credentials
+// clasp (Google's Apps Script CLI) OAuth credentials (fallback when gdrive_oauth.json is absent)
 static constexpr const char* CLIENT_ID =
     "1072944905499-vm2v2i5dvn0a0d2o4ca36i1vge8cvbn0.apps.googleusercontent.com";
 static constexpr const char* CLIENT_SECRET = "v6V3fKV_zWU7iw1DrpO1rknX";
 
+static void LoadGDriveOAuthConfig(const std::string& tokenPath,
+                                  std::string& clientId,
+                                  std::string& clientSecret) {
+    clientId = CLIENT_ID;
+    clientSecret = CLIENT_SECRET;
+    auto sep = tokenPath.find_last_of("\\/");
+    if (sep == std::string::npos) return;
+    std::string cfgPath = tokenPath.substr(0, sep + 1) + "gdrive_oauth.json";
+    std::ifstream f(FileUtil::Utf8ToPath(cfgPath));
+    if (!f) return;
+    std::string content((std::istreambuf_iterator<char>(f)), {});
+    auto j = Json::Parse(content);
+    if (j["client_id"].type == Json::Type::String &&
+        j["client_secret"].type == Json::Type::String &&
+        !j["client_id"].str().empty() &&
+        !j["client_secret"].str().empty()) {
+        clientId = j["client_id"].str();
+        clientSecret = j["client_secret"].str();
+        LOG("[GDrive] Using custom OAuth client from %s", cfgPath.c_str());
+    }
+}
+
 std::string GoogleDriveProvider::BuildRefreshBody(const std::string& refreshToken) const {
-    return "client_id=" + UrlEncode(CLIENT_ID) +
-        "&client_secret=" + UrlEncode(CLIENT_SECRET) +
+    std::string clientId, clientSecret;
+    LoadGDriveOAuthConfig(m_tokenPath, clientId, clientSecret);
+    return "client_id=" + UrlEncode(clientId) +
+        "&client_secret=" + UrlEncode(clientSecret) +
         "&refresh_token=" + UrlEncode(refreshToken) +
         "&grant_type=refresh_token";
 }
